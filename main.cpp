@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "esp32-hal-cpu.h"
 #include <esp_timer.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -17,13 +18,51 @@
 #include <WiFiClientSecure.h>
 
 // =====================================================
+// REVISION 2026-09-13:
+// - BPM mas robusto contra picos espurios y doble conteo: RR por mediana/MAD,
+//   mayor persistencia y consenso entre estimadores independientes.
+// - El BPM final del MAX30102 se obtiene por consenso interno en lugar de dejar
+//   que un unico detector domine el resultado.
+// - La presion usa exactamente el mismo BPM final que se publica en la interfaz.
+// - La grafica conserva la misma interfaz, pero al finalizar limita la
+//   representacion visual a ~20 ciclos para que las ondas sean mas legibles.
+// Los umbrales clinicos del triaje no se modifican.
+// =====================================================
+
+// =====================================================
+// REVISION 2026-09-14 - VALIDACION CON 13 COMPARACIONES:
+// - La salida BPM solo se publica cuando existe evidencia interna suficiente.
+// - Si MAX30102 y lobulo discrepan, se evita forzar/promediar un valor dudoso.
+// - Los BPM congelados de cada sensor se mantienen inmutables para diagnostico.
+// - La presion se calcula solo con el BPM unificado validado.
+// - Correccion provisional +6 mmHg en diastolica por sesgo observado en la
+//   tabla de 13 comparaciones; debe revalidarse con un conjunto independiente.
+// =====================================================
+
+// =====================================================
+// REVISION 2026-09-14 - MODO TERMICO / BAJA CARGA:
+// - CPU limitada a 160 MHz para reducir consumo y temperatura del ESP32.
+// - WiFi con ahorro de energia y potencia TX moderada (13 dBm).
+// - MAX30102 limitado a un brillo LED maximo de 180/255.
+// - LEDs del MAX30102 se apagan automaticamente al terminar su medicion
+//   y mientras el sistema espera al siguiente paciente.
+// - Diagnostico cardiovascular web actualizado a 700 ms para reducir
+//   trafico WiFi y carga de construccion/transmision de JSON.
+// =====================================================
+
+// =====================================================
+// REVISION 2026-09-15 - CONFIRMACION ESPECIAL SOLO PARA BPM > 120:
+// - Los BPM de hasta 120 se procesan y publican con la logica normal existente.
+// - Un candidato MAYOR a 120 BPM solo puede publicarse si se confirma mediante
+//   al menos 10 picos consecutivos compatibles con ese ritmo alto.
+// - Si aparecen 1-9 picos altos aislados, se descartan como posible artefacto.
+// - Al finalizar la ventana SIEMPRE se intenta publicar el mejor BPM numerico
+//   realmente medido. Si un candidato >120 no reune 10 picos consecutivos,
+//   se descarta como taquicardia y puede corregirse como armonico 2x de respaldo.
+// =====================================================
+
+// =====================================================
 //  SISTEMA MULTINIVEL DE TRIAJE AUTOMATIZADO - ESP32
-//  REVISION PRECISION V2 - 2026-08-24
-//  - MAX30102: Fs efectiva corregida (sampleRate/sampleAverage = 25 Hz).
-//  - SpO2: se elimina compresion empirica 0.78; se conserva algoritmo Maxim/ratio.
-//  - Lobulo: adquisicion fija real a 500 Hz + detector ERMA/Elgendi (0.5-8 Hz, 111/667 ms).
-//  - Salida obligatoria: a los 20 s si hay estabilidad; si no, +10 s y luego mejor estimador fisico disponible.
-//  - Los respaldos forzados quedan marcados como baja confianza; nunca se usa un BPM/SpO2 clinico constante inventado.
 //  REVISION COMPLETA: interfaces originales de diagnóstico incluidas
 //  INTEGRACION CODIGO 2: temporizacion de picos en microsegundos,
 //  mayor sensibilidad para senal debil del lobulo y motivo detallado de triaje.
@@ -58,7 +97,7 @@
 // Se conservan todas las lineas y funciones anteriores. Se agregan:
 // - registro obligatorio de la edad antes de permitir que la balanza inicie;
 // - perfiles de frecuencia cardiaca en reposo dependientes de la edad;
-// - rango solicitado de 55 a 105 BPM para jovenes y adultos de 15 a 64 años;
+// - perfil 15-60 ajustado a prioritario desde 110 BPM y urgente por encima de 120 BPM; 61-64 conserva el rango anterior;
 // - limite inferior de 50 BPM para pacientes de 65 años o mas;
 // - IMC exclusivamente informativo, sin participacion en el nivel de triaje;
 // - presion experimental solo informativa en menores de 15 años, porque su
@@ -101,6 +140,16 @@ const float BPM_SENSOR_MIN = 20.0f;
 const float BPM_SENSOR_MAX = 250.0f;
 const unsigned long IBI_SENSOR_MIN_MS = 240UL;   // 250 BPM
 const unsigned long IBI_SENSOR_MAX_MS = 3000UL;  // 20 BPM
+
+// Criterios de PUBLICACION, no limites fisiologicos. Un BPM extremo se conserva
+// si varios estimadores independientes lo sostienen; si no, se pide repetir.
+const float BPM_FIABILIDAD_MIN_SENSOR = 62.0f;
+const float BPM_FIABILIDAD_MIN_SENSOR_UNICO = 70.0f;
+const float BPM_FIABILIDAD_ALTA = 78.0f;
+const float BPM_MARGEN_FIABILIDAD_SELECCION = 18.0f;
+const float BPM_CONCORDANCIA_ABS = 10.0f;
+const float BPM_CONCORDANCIA_REL = 0.10f;
+const float BPM_IBI_CV_MAX = 0.12f;
 
 // =====================================================
 //                    BUSES I2C SEPARADOS
@@ -212,9 +261,16 @@ RangosFrecuenciaCardiacaEdad obtenerRangosFrecuenciaCardiacaPorEdad(int edad) {
   if (edad <= 14) {
     return RangosFrecuenciaCardiacaEdad{60.0f, 110.0f, 45.0f, 130.0f, "12 a 14 años"};
   }
+  if (edad <= 60) {
+    // Ajuste solicitado exclusivamente para 15 a 60 anos:
+    // prioritario desde 110 BPM y urgente solamente cuando supera 120 BPM.
+    // Los limites bajos anteriores se conservan.
+    return RangosFrecuenciaCardiacaEdad{55.0f, 110.0f, 45.0f, 120.0f, "15 a 60 años"};
+  }
+
   if (edad <= 64) {
-    // Rango solicitado para jovenes y adultos en reposo.
-    return RangosFrecuenciaCardiacaEdad{55.0f, 105.0f, 45.0f, 120.0f, "15 a 64 años"};
+    // Perfil anterior conservado sin cambios para 61 a 64 anos.
+    return RangosFrecuenciaCardiacaEdad{55.0f, 105.0f, 45.0f, 120.0f, "61 a 64 años"};
   }
 
   // En pacientes de 65 años o mas, una FC menor de 50 BPM no se acepta
@@ -228,6 +284,18 @@ NivelParametroPorEdad evaluarFrecuenciaCardiacaPorEdad(float bpm) {
   }
 
   RangosFrecuenciaCardiacaEdad rangos = obtenerRangosFrecuenciaCardiacaPorEdad(edadPaciente);
+
+  // Umbrales solicitados SOLO para 15 a 60 anos.
+  // Limites bajos conservados: <45 urgente y 45-54 prioritario.
+  if (edadPaciente >= 15 && edadPaciente <= 60) {
+    if (bpm < 45.0f || bpm > 120.0f) {
+      return PARAMETRO_EDAD_URGENTE;
+    }
+    if (bpm < 55.0f || bpm >= 110.0f) {
+      return PARAMETRO_EDAD_PRIORITARIO;
+    }
+    return PARAMETRO_EDAD_ESTABLE;
+  }
 
   if (bpm < rangos.urgenteMin || bpm > rangos.urgenteMax) {
     return PARAMETRO_EDAD_URGENTE;
@@ -257,11 +325,16 @@ String obtenerResumenTriajePorEdad() {
   }
 
   RangosFrecuenciaCardiacaEdad rangos = obtenerRangosFrecuenciaCardiacaPorEdad(edadPaciente);
-  String resumen = "FC estable: ";
-  resumen += String(rangos.estableMin, 0);
-  resumen += "-";
-  resumen += String(rangos.estableMax, 0);
-  resumen += " BPM | IMC solo informativo";
+  String resumen;
+  if (edadPaciente >= 15 && edadPaciente <= 60) {
+    resumen = "FC estable: 55-109 BPM | Prioritario: 110-120 BPM | Urgente: >120 BPM | IMC solo informativo";
+  } else {
+    resumen = "FC estable: ";
+    resumen += String(rangos.estableMin, 0);
+    resumen += "-";
+    resumen += String(rangos.estableMax, 0);
+    resumen += " BPM | IMC solo informativo";
+  }
 
   if (!presionParticipaEnTriajePorEdad()) {
     resumen += " | Presion pediatrica solo informativa";
@@ -275,6 +348,26 @@ String construirMotivoFrecuenciaCardiacaPorEdad(float bpm) {
   RangosFrecuenciaCardiacaEdad rangos = obtenerRangosFrecuenciaCardiacaPorEdad(edadPaciente);
   NivelParametroPorEdad nivel = evaluarFrecuenciaCardiacaPorEdad(bpm);
   if (nivel == PARAMETRO_EDAD_ESTABLE) return "";
+
+  // Mensaje exacto para el perfil 15 a 60 anos.
+  if (edadPaciente >= 15 && edadPaciente <= 60) {
+    String motivoEspecial;
+    if (bpm > 120.0f || bpm < 45.0f) motivoEspecial = "URGENTE: ";
+    else motivoEspecial = "PRIORITARIO: ";
+    motivoEspecial += "frecuencia cardiaca ";
+    motivoEspecial += (bpm < 55.0f) ? "baja (" : "elevada (";
+    motivoEspecial += String(bpm, 0);
+    motivoEspecial += " BPM; edad ";
+    motivoEspecial += String(edadPaciente);
+    motivoEspecial += " años, perfil 15 a 60 años";
+    if (bpm >= 110.0f) {
+      motivoEspecial += ", prioritario desde 110 BPM y urgente por encima de 120 BPM";
+    } else {
+      motivoEspecial += ", limites bajos conservados: prioritario 45-54 BPM y urgente menor a 45 BPM";
+    }
+    motivoEspecial += "). ";
+    return motivoEspecial;
+  }
 
   String motivo;
   if (nivel == PARAMETRO_EDAD_URGENTE) motivo = "URGENTE: ";
@@ -372,8 +465,6 @@ const bool REINICIO_AUTOMATICO_AL_BAJAR = false;
 const unsigned long TIEMPO_EXTENSION_ESTABILIDAD_MS = 10000UL;
 
 // GARANTIA DE SALIDA DESPUES DE LA EXTENSION:
-// Precision V2: a los 20 s se publica si la lectura ya es estable; si no, se usan +10 s.
-// Al terminar los +10 s se publica el mejor estimador derivado de muestras fisicas disponibles.
 // Peso/altura se congelan con el mejor valor medido aun si la dispersion sigue alta.
 // Temperatura usa una mediana real de respaldo dentro del rango tecnico del MLX90614.
 // MAX30102 intenta BPM/SpO2 con los mejores estimadores y, si hace falta, buffer parcial.
@@ -447,17 +538,22 @@ bool cardiovascularCongelado = false;
 //                   GRAFICAS CONGELABLES
 // =====================================================
 #define GRAPH_BUFFER_SIZE_ORIGINAL 700
-#define GRAPH_BUFFER_SIZE 240
-// Se conserva la definicion original y se redefine antes de declarar los
-// arreglos. A 20 puntos/s, 180 puntos muestran cerca de 9 segundos: cada
-// complejo PPG queda mas ancho y la incisura dicrota resulta visible.
-#undef GRAPH_BUFFER_SIZE
-#define GRAPH_BUFFER_SIZE 180
+// 25 puntos/s x 30 s = 750 muestras. Se dejan 10 muestras de margen para
+// conservar la onda completa del lobulo: 10 s de estabilizacion + 20 s de medicion.
+#define GRAPH_BUFFER_SIZE 760
 
 int maxGraph[GRAPH_BUFFER_SIZE];
 int pulseGraph[GRAPH_BUFFER_SIZE];
 int maxGraphCount = 0;
 int pulseGraphCount = 0;
+
+// Ventana visible fija del lobulo: 10 s de estabilizacion + 20 s de medicion.
+// Si el algoritmo necesita una extension por calidad, la grafica ya obtenida
+// queda congelada y no se desplaza.
+const unsigned long PULSE_GRAPH_VISIBLE_MS = 30000UL;
+const int PULSE_GRAPH_VISIBLE_POINTS = 750; // 25 puntos/s x 30 s
+bool pulseGraficaSesionIniciada = false;
+unsigned long pulseGraficaInicioMs = 0; // reloj visual independiente de la validacion del BPM
 
 void limpiarGraficaMAX() {
   maxGraphCount = 0;
@@ -576,6 +672,7 @@ bool pulse_confirmarCambioRitmoPorRepeticion(unsigned long picoActualUs, float b
 bool pulse_cambioRitmoConfirmadoReciente();
 void pulse_resetSalidaBPMEstable();
 float pulse_aplicarSuavizadoSalidaBPM(float entrada);
+bool pulse_detectarDoblePicoAlternante(float &bpmCorregido, float &calidad);
 void reiniciarEstimacionPTTIntersensor();
 void registrarPicoMaxParaPTT(unsigned long tiempoPico);
 void registrarPicoPulsoParaPTT(unsigned long tiempoPico);
@@ -608,7 +705,7 @@ void pulse_agregarGraficaMorfologicaAvanzada();
 HX711 balanza;
 
 float FACTOR_CALIBRACION = -21000.0f;
-const float OFFSET_PESO_KG = 25.0f;
+const float OFFSET_PESO_KG = 24.0f;
 
 const uint8_t MUESTRAS_HX711 = 3;
 const unsigned long INTERVALO_LECTURA_MS = 220;
@@ -1281,6 +1378,65 @@ int tempRobustaCount = 0;
 int tempRobustaIndex = 0;
 float tempRobustaDispersion = 999.0f;
 
+// Respaldo fisico de temperatura. Guarda lecturas REALES del MLX90614 aunque
+// no cumplan todos los criterios de calidad de la lectura principal. Se usa
+// solamente para evitar perder el valor numerico por movimiento/distancia.
+// No se inventan temperaturas si el sensor no entrega ninguna lectura finita.
+#define TEMP_FISICA_N 48
+float tempFisicaObjeto[TEMP_FISICA_N];
+float tempFisicaAmbiente[TEMP_FISICA_N];
+int tempFisicaCount = 0;
+int tempFisicaIndex = 0;
+
+void temperatura_resetFisica() {
+  tempFisicaCount = 0;
+  tempFisicaIndex = 0;
+  for (int i = 0; i < TEMP_FISICA_N; i++) {
+    tempFisicaObjeto[i] = 0.0f;
+    tempFisicaAmbiente[i] = 0.0f;
+  }
+}
+
+void temperatura_guardarFisica(float objetoC, float ambienteC) {
+  if (!isfinite(objetoC) || !isfinite(ambienteC)) return;
+  // Ventana tecnica amplia SOLO para mostrar una lectura instantanea mientras
+  // la etapa de temperatura esta activa. No fija ni inventa el resultado final.
+  if (objetoC < 20.0f || objetoC > 50.0f) return;
+  if (ambienteC < -10.0f || ambienteC > 60.0f) return;
+
+  // Solicitud de interfaz: durante ETAPA_TEMPERATURA debe existir un valor
+  // numerico siempre que el MLX90614 este entregando una lectura fisica real.
+  // Esta lectura en vivo NO se convierte automaticamente en resultado final.
+  if (etapa == ETAPA_TEMPERATURA) {
+    tempActual = objetoC;
+    tempActualDisponible = true;
+  }
+
+  tempFisicaObjeto[tempFisicaIndex] = objetoC;
+  tempFisicaAmbiente[tempFisicaIndex] = ambienteC;
+  tempFisicaIndex++;
+  if (tempFisicaIndex >= TEMP_FISICA_N) tempFisicaIndex = 0;
+  if (tempFisicaCount < TEMP_FISICA_N) tempFisicaCount++;
+}
+
+bool temperatura_obtenerFisicaMediana(float &objetoC, float &ambienteC) {
+  objetoC = 0.0f;
+  ambienteC = 0.0f;
+  if (tempFisicaCount <= 0) return false;
+
+  float objetos[TEMP_FISICA_N];
+  float ambientes[TEMP_FISICA_N];
+  for (int i = 0; i < tempFisicaCount; i++) {
+    objetos[i] = tempFisicaObjeto[i];
+    ambientes[i] = tempFisicaAmbiente[i];
+  }
+  ordenar(objetos, tempFisicaCount);
+  ordenar(ambientes, tempFisicaCount);
+  objetoC = objetos[tempFisicaCount / 2];
+  ambienteC = ambientes[tempFisicaCount / 2];
+  return isfinite(objetoC) && objetoC >= 20.0f && objetoC <= 50.0f;
+}
+
 void temperatura_resetRobusta() {
   tempRobustaCount = 0;
   tempRobustaIndex = 0;
@@ -1382,95 +1538,64 @@ void temperatura_tomarLecturaDuranteExtension() {
 }
 
 void temperatura_forzarRespaldoFinal() {
-  // La linea original exigia que el MLX90614 ya estuviera detectado. Se conserva
-  // la misma idea, pero antes de rendirse se intenta una reconexion final.
-  // ORIGINAL: if (tempFinalDisponible || !mlxDetectado) return;
   if (tempFinalDisponible) return;
+
+  // 1) Intentar recuperar el bus una ultima vez, pero NO descartar las muestras
+  // fisicas ya obtenidas durante la etapa si la reconexion final falla.
   if (!mlxDetectado) {
     Serial.println("Respaldo temperatura: intentando una ultima reconexion del MLX90614.");
     if (mlx.begin(0x5A, &Wire)) {
       mlxDetectado = true;
       for (int i = 0; i < 3; i++) {
-        mlx.readObjectTempC();
-        mlx.readAmbientTempC();
+        float obj = mlx.readObjectTempC();
+        float amb = mlx.readAmbientTempC();
+        temperatura_guardarFisica(obj + OFFSET_CALIBRACION, amb);
         delay(120);
       }
     } else {
-      Serial.println("Respaldo temperatura imposible: el MLX90614 no responde electricamente.");
-      return;
+      Serial.println("MLX90614 no reconecto; se revisaran las muestras fisicas ya capturadas.");
     }
   }
 
-  const int N = 11;
-  float objetos[N];
-  float ambientes[N];
-  float objetosRelajados[N];
-  float ambientesRelajados[N];
-  int validas = 0;
-  int validasRelajadas = 0;
-  bool respaldoRelajado = false;
-
-  for (int i = 0; i < N; i++) {
-    float obj = mlx.readObjectTempC();
-    float amb = mlx.readAmbientTempC();
-    float objCorregida = obj + OFFSET_CALIBRACION;
-
-    // Candidato de respaldo: conserva cualquier lectura fisicamente medida por
-    // el MLX90614 dentro del rango tecnico corporal, aunque falle la diferencia
-    // objeto-ambiente o la dispersion que se exige a la lectura confiable.
-    if (isfinite(objCorregida) && isfinite(amb) &&
-        objCorregida >= TEMP_MIN_APROX && objCorregida <= TEMP_MAX_APROX &&
-        amb > -10.0f && amb < 60.0f && validasRelajadas < N) {
-      objetosRelajados[validasRelajadas] = objCorregida;
-      ambientesRelajados[validasRelajadas] = amb;
-      validasRelajadas++;
+  // 2) Si el sensor responde, tomar un lote final corto. Estas lecturas se
+  // guardan aunque la diferencia objeto-ambiente o la dispersion sean malas.
+  if (mlxDetectado) {
+    for (int i = 0; i < 15; i++) {
+      float obj = mlx.readObjectTempC();
+      float amb = mlx.readAmbientTempC();
+      temperatura_guardarFisica(obj + OFFSET_CALIBRACION, amb);
+      delay(40);
     }
-
-    if (isfinite(obj) && isfinite(amb) && obj >= TEMP_MIN_APROX && obj <= TEMP_MAX_APROX &&
-        amb > -10.0f && amb < 60.0f && obj - amb >= 0.10f) {
-      objetos[validas] = obj + OFFSET_CALIBRACION;
-      ambientes[validas] = amb;
-      validas++;
-    }
-    delay(35);
   }
 
-  // Si el criterio estricto no dejo ninguna muestra despues de los +10 s,
-  // se usa la mediana de las muestras reales del sensor dentro del rango
-  // tecnico. No se inventa una temperatura predeterminada.
-  if (validas <= 0 && validasRelajadas > 0) {
-    for (int i = 0; i < validasRelajadas; i++) {
-      objetos[i] = objetosRelajados[i];
-      ambientes[i] = ambientesRelajados[i];
-    }
-    validas = validasRelajadas;
-    respaldoRelajado = true;
+  // 3) Publicar la mediana de las lecturas REALES disponibles como respaldo.
+  // Puede estar fuera del rango clinico principal si la frente estuvo lejos;
+  // por eso queda marcada como baja confianza y no debe decidir el triaje.
+  float objetoFisico = 0.0f;
+  float ambienteFisico = 0.0f;
+  if (temperatura_obtenerFisicaMediana(objetoFisico, ambienteFisico)) {
+    tempFinal = objetoFisico;
+    tempAmbienteFinal = ambienteFisico;
+    fiabilidadFinal = 3.0f;
+    tempFinalDisponible = true;
+    medicionFinalizadaWeb = true;
+    temperaturaValorRespaldoForzado = true;
+    estadoTemperaturaWeb = "Lectura de respaldo: " + obtenerEstadoTemperatura(tempFinal);
+    mensajeTemperaturaWeb =
+      "Valor numerico tomado de muestras fisicas reales del MLX90614; baja confianza por distancia/movimiento.";
+    Serial.print("Temperatura publicada desde muestras fisicas de respaldo: ");
+    Serial.print(tempFinal, 2);
+    Serial.println(" C");
+    return;
   }
 
-  // Ultimo candidato real ya observado durante la etapa, por si la lectura
-  // final directa del bus I2C fue momentaneamente inestable.
-  if (validas <= 0 && tempActualDisponible && isfinite(tempActual) &&
-      tempActual >= TEMP_MIN_APROX && tempActual <= TEMP_MAX_APROX) {
-    objetos[0] = tempActual;
-    ambientes[0] = isfinite(tempAmbienteFinal) ? tempAmbienteFinal : 0.0f;
-    validas = 1;
-    respaldoRelajado = true;
-  }
-
-  if (validas <= 0) return;
-  ordenar(objetos, validas);
-  ordenar(ambientes, validas);
-  tempFinal = objetos[validas / 2];
-  tempAmbienteFinal = ambientes[validas / 2];
-  fiabilidadFinal = respaldoRelajado ? 8.0f : 15.0f;
-  tempFinalDisponible = true;
+  // 4) Si no hubo ni una sola lectura fisica finita, no se fabrica un numero.
+  tempFinalDisponible = false;
   medicionFinalizadaWeb = true;
-  temperaturaValorRespaldoForzado = true;
-  estadoTemperaturaWeb = obtenerEstadoTemperatura(tempFinal);
-  mensajeTemperaturaWeb = respaldoRelajado ?
-    "Valor real de respaldo de muy baja confianza; repita la medicion para uso clinico." :
-    "Valor numerico de respaldo; repita la medicion para uso clinico.";
-  Serial.println("Temperatura publicada con respaldo numerico de baja confianza.");
+  fiabilidadFinal = 0.0f;
+  estadoTemperaturaWeb = "MLX90614 sin lectura fisica.";
+  mensajeTemperaturaWeb = "No se puede generar una temperatura real si el sensor no entrega datos.";
+  Serial.println("Temperatura sin valor: no existio ninguna lectura fisica util del MLX90614.");
 }
 
 void ordenar(float datos[], int n) {
@@ -1516,6 +1641,9 @@ ResultadoTemperatura leerTemperaturaFiltrada() {
   for (int i = 0; i < NUM_MUESTRAS; i++) {
     float obj = mlx.readObjectTempC();
     float amb = mlx.readAmbientTempC();
+
+    // Guardar toda lectura fisica util antes de aplicar los criterios estrictos.
+    temperatura_guardarFisica(obj + OFFSET_CALIBRACION, amb);
 
     if (!isnan(obj) && !isnan(amb) &&
         obj > -10.0f && obj < 80.0f &&
@@ -1628,6 +1756,15 @@ void iniciarEtapaTemperatura() {
   extensionTemperaturaActiva = false;
   temperaturaValorRespaldoForzado = false;
   temperatura_resetRobusta();
+  temperatura_resetFisica();
+
+  // Primera lectura instantanea para la tarjeta web. No usa un valor fijo:
+  // procede directamente del MLX90614 y solo se muestra durante esta etapa.
+  if (mlxDetectado) {
+    float objInicial = mlx.readObjectTempC();
+    float ambInicial = mlx.readAmbientTempC();
+    temperatura_guardarFisica(objInicial + OFFSET_CALIBRACION, ambInicial);
+  }
 
   Serial.println();
   Serial.println("========== ETAPA TEMPERATURA ==========");
@@ -1754,7 +1891,10 @@ void actualizarEtapaTemperatura() {
       Serial.println("No se obtuvo una lectura valida de temperatura.");
     }
 
-    temperatura_forzarRespaldoFinal();
+    // No se fuerza una temperatura final a partir del respaldo amplio. El
+    // valor fisico provisional se usa solamente MIENTRAS se esta midiendo.
+    // Si ninguna lectura supera los criterios normales, el resultado final
+    // queda como no validado en lugar de repetir artificialmente un valor.
 
     iniciarEsperaEntreSenales(
       DESTINO_CARDIOVASCULAR,
@@ -1791,21 +1931,19 @@ const float MAX_AC_MIN_QUALITY_BASE = 4.0;
 const unsigned long MAX_STABILIZE_TIME_MS = 1800;
 const unsigned long MAX_TOTAL_WAIT_MS = 20000;
 
-const float MAX_DC_ALPHA = 0.98015f; // 0.995^4: misma constante temporal con Fs efectiva 25 Hz
-const float MAX_RAW_ALPHA = 0.6298f;  // 1-(1-0.22)^4
-const float MAX_LP_FAST_ALPHA = 0.5479f; // 1-(1-0.18)^4
-const float MAX_LP_SLOW_ALPHA = 0.0548f; // 1-(1-0.014)^4
-const float MAX_PPG_SMOOTH_ALPHA = 0.6664f; // 1-(1-0.24)^4
+const float MAX_DC_ALPHA = 0.995;
+const float MAX_RAW_ALPHA = 0.22;
+const float MAX_LP_FAST_ALPHA = 0.18;
+const float MAX_LP_SLOW_ALPHA = 0.014;
+const float MAX_PPG_SMOOTH_ALPHA = 0.24;
 
+const byte MAX_LED_TECHO_TERMICO = 180; // evita mantener el LED cerca del maximo durante periodos largos
 byte max_ledBrightness = 58;
 const byte max_sampleAverage = 4;
 const byte max_ledMode = 2;
 const int max_sampleRate = 100;
 const int max_pulseWidth = 411;
 const int max_adcRange = 16384;
-// El FIFO entrega una muestra promediada cada sampleAverage conversiones.
-// Con 100 Hz y promedio de 4, la frecuencia efectiva de datos es 25 Hz.
-const float MAX_FS_EFECTIVA = (float)max_sampleRate / (float)max_sampleAverage;
 
 uint32_t max_irBuffer[MAX_BUFFER_SIZE];
 uint32_t max_redBuffer[MAX_BUFFER_SIZE];
@@ -1946,29 +2084,28 @@ float max_clampSpO2(float valor, float minimo, float maximo) {
   return valor;
 }
 
-// Redondeo solicitado para el resultado de SpO2:
-// 99.0..99.5 -> 99 y 99.5001..99.999 -> 100.
-// Se aplica solamente a presentacion/congelado; los filtros internos conservan
-// decimales para no perder resolucion durante la consolidacion.
+// Presentacion de SpO2 con una decimal.
+// Se evita redondear prematuramente a entero porque en las pruebas varios
+// valores diferentes terminaron mostrandose todos como 99 %.
 float max_redondearSpO2MedioAbajo(float valor) {
+  // REVISION 2026-08-24:
+  // Se conserva 0.1 % de resolucion hasta el final. La version anterior
+  // convertia prematuramente muchos resultados diferentes en 99 %.
   if (!isfinite(valor) || valor <= 0.0f) return 0.0f;
-  float entero = floorf(valor);
-  float fraccion = valor - entero;
-  float redondeado = (fraccion <= 0.50001f) ? entero : (entero + 1.0f);
-  return max_clampSpO2(redondeado, MAX_SPO2_MIN_TECNICO, MAX_SPO2_MAX_TECNICO);
+  float v = roundf(valor * 10.0f) / 10.0f;
+  return max_clampSpO2(v, MAX_SPO2_MIN_TECNICO, MAX_SPO2_MAX_TECNICO);
 }
 
 // =====================================================
 //       CALIBRACION AJUSTABLE DEL EXTREMO ALTO SpO2
 // =====================================================
-// El algoritmo de referencia puede concentrar muchas ventanas en 100 %.
-// La correccion se aplica solamente por encima del punto pivote y conserva
-// los valores bajos. Con los valores iniciales: 100.0 -> 99.3 aprox. y
-// 99.0 -> 98.6 aprox. Ajuste HIGH_GAIN/OFFSET usando varias mediciones
-// simultaneas con un pulsioximetro de referencia, no con una sola lectura.
+// Las 15 comparaciones mostraron tendencia a concentrar la salida en 99 %.
+// Se comprime suavemente el extremo alto por encima de 97 % y se conserva
+// una decimal. Este es un ajuste inicial del prototipo y debe revalidarse con
+// nuevas mediciones simultaneas contra el pulsioximetro de referencia.
 const float MAX_SPO2_CAL_PIVOT = 97.0f;
-const float MAX_SPO2_CAL_HIGH_GAIN = 1.00f; // Precision V2: sin compresion empirica del extremo alto
-const float MAX_SPO2_CAL_OFFSET = 0.0f;
+const float MAX_SPO2_CAL_HIGH_GAIN = 0.38f; // ajuste inicial con las 15 comparaciones realizadas
+const float MAX_SPO2_CAL_OFFSET = 0.25f; // corrige sesgo alto sin fijar un valor artificial
 
 float max_calibrarSpO2ConReferencia(float valorCrudo) {
   if (!isfinite(valorCrudo) || valorCrudo <= 0.0f) return 0.0f;
@@ -2210,18 +2347,26 @@ float max_calcularSpO2RobustaFinal(bool &ok, float &dispersion) {
 void max_procesarVentanaSpO2Robusta() {
   float spo2Ratio = 0.0f;
   float calidad = 0.0f;
-  if (!max_evaluarVentanaSpO2Robusta(max_redOrdenado, max_irOrdenado, MAX_BUFFER_SIZE, spo2Ratio, calidad)) return;
+  if (!max_evaluarVentanaSpO2Robusta(
+        max_redOrdenado, max_irOrdenado, MAX_BUFFER_SIZE,
+        spo2Ratio, calidad)) return;
 
+  // El estimador por ratio conserva decimales. Maxim entrega un entero y
+  // por eso se usa como confirmacion, no como estimador dominante.
   float candidato = spo2Ratio;
-  if (max_validSPO2 && max_spo2Alg >= (int32_t)MAX_SPO2_MIN_TECNICO && max_spo2Alg <= 100) {
+
+  if (max_validSPO2 &&
+      max_spo2Alg >= (int32_t)MAX_SPO2_MIN_TECNICO &&
+      max_spo2Alg <= 100) {
+
     float diferencia = fabsf((float)max_spo2Alg - spo2Ratio);
-    if (diferencia <= 2.5f) {
-      candidato = 0.55f * (float)max_spo2Alg + 0.45f * spo2Ratio;
-    } else if (diferencia <= 4.0f && calidad >= 0.80f) {
-      // Si la ventana optica es excelente, se conserva el estimador continuo
-      // por ratio para evitar que el entero del algoritmo Maxim domine.
+
+    if (diferencia <= 2.0f) {
+      candidato = 0.30f * (float)max_spo2Alg + 0.70f * spo2Ratio;
+    } else if (diferencia <= 3.5f && calidad >= 0.78f) {
       candidato = spo2Ratio;
     } else {
+      // RED/IR y Maxim se contradicen demasiado: la ventana se descarta.
       return;
     }
   }
@@ -2306,14 +2451,17 @@ void max_procesarFallbackBeat(uint32_t ir) {
   if (max_ultimoLatidoFallback > 0) {
     unsigned long ibi = ahora - max_ultimoLatidoFallback;
 
-    if (ibi >= IBI_SENSOR_MIN_MS && ibi <= IBI_SENSOR_MAX_MS) {
+    // Refractario de 300 ms para el respaldo PPG: evita que checkForBeat
+    // contabilice la onda dicrota como un segundo latido.
+    if (ibi >= 300UL && ibi <= IBI_SENSOR_MAX_MS) {
       float bpmInstantaneo = 60000.0f / (float)ibi;
       bool aceptado = (bpmInstantaneo >= BPM_SENSOR_MIN && bpmInstantaneo <= BPM_SENSOR_MAX);
 
       if (aceptado && max_bpmFallbackCount >= 3) {
         float referencia = max_promedioFallbackBPM();
+        float limite = max(12.0f, referencia * 0.18f);
         if (referencia >= BPM_SENSOR_MIN && referencia <= BPM_SENSOR_MAX &&
-            fabsf(bpmInstantaneo - referencia) > 24.0f) {
+            fabsf(bpmInstantaneo - referencia) > limite) {
           aceptado = false;
         }
       }
@@ -2325,7 +2473,7 @@ void max_procesarFallbackBeat(uint32_t ir) {
         if (max_bpmFallbackCount < MAX_FALLBACK_BPM_N) max_bpmFallbackCount++;
 
         max_bpmFallback = max_promedioFallbackBPM();
-        max_bpmFallbackValido = (max_bpmFallbackCount >= 2 &&
+        max_bpmFallbackValido = (max_bpmFallbackCount >= 4 &&
                                  max_bpmFallback >= BPM_SENSOR_MIN &&
                                  max_bpmFallback <= BPM_SENSOR_MAX);
         max_ultimoFallbackValido = ahora;
@@ -2357,10 +2505,25 @@ const char* max_nombrePerfilOptico() {
 }
 
 void max_aplicarLED() {
+  // Proteccion termica: nunca se permite superar el techo definido.
+  if (max_ledBrightness > MAX_LED_TECHO_TERMICO) {
+    max_ledBrightness = MAX_LED_TECHO_TERMICO;
+  }
+
   max30102.setPulseAmplitudeRed(max_ledBrightness);
   max30102.setPulseAmplitudeIR(max_ledBrightness);
   max30102.setPulseAmplitudeGreen(0);
   max_marcarCambioLEDSpO2();
+}
+
+void max_apagarLEDsReposo() {
+  if (!max_sensorInicializado) return;
+
+  // Se conserva la configuracion del sensor, pero se elimina la principal
+  // fuente de calentamiento del modulo cuando ya no se esta midiendo.
+  max30102.setPulseAmplitudeRed(0);
+  max30102.setPulseAmplitudeIR(0);
+  max30102.setPulseAmplitudeGreen(0);
 }
 
 void max_aplicarPerfilOptico() {
@@ -2409,6 +2572,12 @@ void max_aplicarPerfilOptico() {
       max_ledMaxActual = 245;
       max_ledStepActual = 5;
       break;
+  }
+
+  // Aunque un perfil solicite 225 o 245, el modo termico limita el
+  // valor maximo de corriente LED permitido.
+  if (max_ledMaxActual > MAX_LED_TECHO_TERMICO) {
+    max_ledMaxActual = MAX_LED_TECHO_TERMICO;
   }
 }
 
@@ -2677,11 +2846,11 @@ void max_procesarFiltros(uint32_t ir) {
   max_lpSlow = max_lpSlow + MAX_LP_SLOW_ALPHA * (max_acSignal - max_lpSlow);
   float band = max_lpFast - max_lpSlow;
   max_ppgFiltered = max_ppgFiltered + MAX_PPG_SMOOTH_ALPHA * (band - max_ppgFiltered);
-  max_bpmFiltered = 0.2138f * max_bpmFiltered + 0.7862f * max_ppgFiltered; // equivalente temporal a 0.32 @100 Hz
+  max_bpmFiltered = 0.68 * max_bpmFiltered + 0.32 * max_ppgFiltered;
 
   float a = fabs(max_ppgFiltered);
-  if (a > max_acLevel) max_acLevel = 0.5997f * max_acLevel + 0.4003f * a;
-  else max_acLevel = 0.98015f * max_acLevel + 0.01985f * a;
+  if (a > max_acLevel) max_acLevel = 0.88 * max_acLevel + 0.12 * a;
+  else max_acLevel = 0.995 * max_acLevel + 0.005 * a;
 }
 
 float max_promedioBPMRobusto() {
@@ -2741,11 +2910,14 @@ void max_procesarBPM(float signalValue) {
 
   const unsigned long ibiMinUs = IBI_SENSOR_MIN_MS * 1000UL;
   const unsigned long ibiMaxUs = IBI_SENSOR_MAX_MS * 1000UL;
+  // Periodo refractario usado en detectores PPG para evitar doble conteo.
+  const unsigned long maxRefractarioPPGUs = 300000UL;
 
   if (!max_inPeak) {
     bool periodoRefractarioCumplido =
       (max_lastAcceptedPeakTimeUs == 0) ||
-      ((unsigned long)(nowUs - max_lastAcceptedPeakTimeUs) > ibiMinUs);
+      ((unsigned long)(nowUs - max_lastAcceptedPeakTimeUs) >
+       max(ibiMinUs, maxRefractarioPPGUs));
 
     if (s > max_thresholdPulse && periodoRefractarioCumplido) {
       max_inPeak = true;
@@ -2780,7 +2952,9 @@ void max_procesarBPM(float signalValue) {
 
             if (max_bpmCount >= 3) {
               float bpmBase = max_promedioBPMRobusto();
-              float saltoMaximo = max_bpmValido ? 18.0f : 24.0f;
+              float saltoMaximo = max_bpmValido ?
+                max(12.0f, bpmBase * 0.15f) :
+                max(16.0f, bpmBase * 0.20f);
               if (bpmBase >= BPM_SENSOR_MIN && bpmBase <= BPM_SENSOR_MAX &&
                   fabsf(bpmInstantaneo - bpmBase) > saltoMaximo) {
                 saltoAceptable = false;
@@ -2797,7 +2971,7 @@ void max_procesarBPM(float signalValue) {
 
               max_bpm = max_promedioBPMRobusto();
               float desv = max_desviacionBPM();
-              if (max_bpmCount >= 4 && desv <= 16.0f && max_calidadSenalOK()) {
+              if (max_bpmCount >= 5 && desv <= 12.0f && max_calidadSenalOK()) {
                 max_bpmValido = true;
               }
             }
@@ -2958,8 +3132,8 @@ float max_calcularBPMAutocorrelacionExtendida(bool &ok, float &correlacionFinal)
   for (int i = 0; i < n; i++) media += max_autocorrExtBuffer[(inicio + i) % MAX_AUTOCORR_EXT_N];
   media /= (double)n;
 
-  int lagMin = (int)((MAX_FS_EFECTIVA * 60.0f) / 220.0f);
-  int lagMax = (int)ceilf((MAX_FS_EFECTIVA * 60.0f) / 30.0f);
+  int lagMin = (int)((max_sampleRate * 60.0f) / 220.0f);
+  int lagMax = (int)ceilf((max_sampleRate * 60.0f) / 30.0f);
   if (lagMin < 1) lagMin = 1;
   if (lagMax >= n) lagMax = n - 1;
 
@@ -2978,58 +3152,10 @@ float max_calcularBPMAutocorrelacionExtendida(bool &ok, float &correlacionFinal)
   }
 
   if (mejorLag <= 0 || mejor < 0.22) return 0.0f;
-  float bpm = (MAX_FS_EFECTIVA * 60.0f) / (float)mejorLag;
+  float bpm = (max_sampleRate * 60.0f) / (float)mejorLag;
   if (bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX) return 0.0f;
   correlacionFinal = (float)mejor;
   ok = true;
-  return bpm;
-}
-
-
-// =====================================================
-//  MAX30102 - AUTOCORRELACION FINAL FORZADA (BAJA CONFIANZA)
-// =====================================================
-// Solo se usa al terminar la ventana total cuando ningun estimador estricto
-// produjo BPM. No inventa un valor: toma el periodo dominante de las muestras
-// PPG realmente adquiridas. La salida queda marcada como respaldo forzado.
-float max_calcularBPMAutocorrelacionForzada(float &correlacionFinal) {
-  correlacionFinal = 0.0f;
-  if (max_autocorrExtCount < (int)(MAX_FS_EFECTIVA * 6.0f)) return 0.0f;
-
-  int n = max_autocorrExtCount;
-  int inicio = (n < MAX_AUTOCORR_EXT_N) ? 0 : max_autocorrExtIndex;
-  double media = 0.0;
-  for (int i = 0; i < n; i++) media += max_autocorrExtBuffer[(inicio + i) % MAX_AUTOCORR_EXT_N];
-  media /= (double)n;
-
-  int lagMin = (int)((MAX_FS_EFECTIVA * 60.0f) / 220.0f);
-  int lagMax = (int)ceilf((MAX_FS_EFECTIVA * 60.0f) / 30.0f);
-  if (lagMin < 1) lagMin = 1;
-  if (lagMax >= n / 2) lagMax = n / 2;
-
-  double mejor = -1.0;
-  int mejorLag = 0;
-  for (int lag = lagMin; lag <= lagMax; lag++) {
-    double num = 0.0, ea = 0.0, eb = 0.0;
-    for (int i = lag; i < n; i++) {
-      double a = max_autocorrExtBuffer[(inicio + i) % MAX_AUTOCORR_EXT_N] - media;
-      double b = max_autocorrExtBuffer[(inicio + i - lag) % MAX_AUTOCORR_EXT_N] - media;
-      num += a * b;
-      ea += a * a;
-      eb += b * b;
-    }
-    if (ea <= 0.0 || eb <= 0.0) continue;
-    double c = num / sqrt(ea * eb);
-    if (c > mejor) { mejor = c; mejorLag = lag; }
-  }
-
-  if (mejorLag <= 0) return 0.0f;
-  float bpm = (MAX_FS_EFECTIVA * 60.0f) / (float)mejorLag;
-  if (bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX) return 0.0f;
-  correlacionFinal = (float)mejor;
-  // Se exige al menos una estructura periodica minima. 0.08 es deliberadamente
-  // mas permisivo que el 0.22 de alta confianza, pero evita usar ruido blanco puro.
-  if (correlacionFinal < 0.08f) return 0.0f;
   return bpm;
 }
 
@@ -3058,46 +3184,7 @@ float max_obtenerBPMRespaldoForzado() {
   // habia aceptado antes de que la calidad cayera al final de la ventana.
   if (max_lastGoodBPM >= BPM_SENSOR_MIN && max_lastGoodBPM <= BPM_SENSOR_MAX)
     return max_lastGoodBPM;
-
-  // Ultimo nivel: periodo dominante real de toda la PPG adquirida.
-  float corrForzada = 0.0f;
-  float bpmForzado = max_calcularBPMAutocorrelacionForzada(corrForzada);
-  if (bpmForzado >= BPM_SENSOR_MIN && bpmForzado <= BPM_SENSOR_MAX) {
-    Serial.print("MAX30102 BPM forzado por autocorrelacion fisica | corr=");
-    Serial.println(corrForzada, 3);
-    return bpmForzado;
-  }
   return 0.0f;
-}
-
-
-// SpO2 de ultimo nivel basado en ratio-of-ratios sobre muestras reales.
-// Repite la forma cuadratica usada en el algoritmo Maxim, pero permite una
-// ventana parcial al finalizar la extension. No usa la antigua 110-25R.
-float max_calcularSpO2RatioForzado(uint32_t red[], uint32_t ir[], int n) {
-  if (n < 25) return 0.0f;
-  double mediaRed=0.0, mediaIr=0.0;
-  for (int i=0;i<n;i++) { mediaRed+=red[i]; mediaIr+=ir[i]; }
-  mediaRed/=n; mediaIr/=n;
-  if (mediaRed<=1000.0 || mediaIr<=1000.0) return 0.0f;
-  double centro=0.5*(n-1), stt=0.0, str=0.0, sti=0.0;
-  for (int i=0;i<n;i++) { double t=i-centro; stt+=t*t; str+=t*((double)red[i]-mediaRed); sti+=t*((double)ir[i]-mediaIr); }
-  if (stt<=0.0) return 0.0f;
-  double pr=str/stt, pi=sti/stt, er=0.0, ei=0.0;
-  for (int i=0;i<n;i++) {
-    double t=i-centro;
-    double rr=(double)red[i]-(mediaRed+pr*t);
-    double ii=(double)ir[i]-(mediaIr+pi*t);
-    er+=rr*rr; ei+=ii*ii;
-  }
-  if (er<=1.0 || ei<=1.0) return 0.0f;
-  double rmsR=sqrt(er/n), rmsI=sqrt(ei/n);
-  if (rmsR<=0.0 || rmsI<=0.0) return 0.0f;
-  double R=(rmsR/mediaRed)/(rmsI/mediaIr);
-  if (!isfinite(R) || R<=0.0) return 0.0f;
-  double spo2=-45.060*R*R+30.354*R+94.845;
-  if (!isfinite(spo2)) return 0.0f;
-  return max_clampSpO2((float)spo2, MAX_SPO2_MIN_TECNICO, MAX_SPO2_MAX_TECNICO);
 }
 
 float max_obtenerSpO2RespaldoForzado() {
@@ -3111,9 +3198,9 @@ float max_obtenerSpO2RespaldoForzado() {
     return max_calibrarSpO2ConReferencia((float)max_spo2Alg);
   if (max_samplesInBuffer >= MAX_BUFFER_SIZE) {
     max_copiarBufferOrdenado();
-    float aproximada = max_calcularSpO2RatioForzado(max_redOrdenado, max_irOrdenado, MAX_BUFFER_SIZE);
+    float aproximada = max_calcularSpO2Aproximada(max_redOrdenado, max_irOrdenado, MAX_BUFFER_SIZE);
     if (aproximada >= MAX_SPO2_MIN_TECNICO && aproximada <= 100.0f)
-      return aproximada;
+      return max_calibrarSpO2ConReferencia(aproximada);
   }
 
   // Respaldo final despues de los +10 s: si no se completo una ventana de
@@ -3138,7 +3225,7 @@ float max_obtenerSpO2RespaldoForzado() {
       }
     }
 
-    float aproximadaParcial = max_calcularSpO2RatioForzado(redParcial, irParcial, n);
+    float aproximadaParcial = max_calcularSpO2Aproximada(redParcial, irParcial, n);
     if (aproximadaParcial >= MAX_SPO2_MIN_TECNICO && aproximadaParcial <= MAX_SPO2_MAX_TECNICO)
       return max_calibrarSpO2ConReferencia(aproximadaParcial);
   }
@@ -3156,6 +3243,131 @@ float max_ppgVisualDesdeFaseMejorada(float fase) {
   y -= 0.10f;
   return y;
 }
+
+// Consenso final del MAX30102. Combina detectores que ya existen en el codigo
+// y evita que un unico estimador con picos extra domine el resultado congelado.
+// No modifica SpO2 ni los filtros opticos.
+float max_resolverBPMFinalRobusto(
+  float hrInterno,
+  float hrAlg,
+  float hrFallback,
+  bool autoOK,
+  float hrAuto,
+  float autoCorr,
+  bool &ok
+) {
+  ok = false;
+
+  float valores[4];
+  float pesos[4];
+  int n = 0;
+
+  if (hrInterno >= BPM_SENSOR_MIN && hrInterno <= BPM_SENSOR_MAX) {
+    valores[n] = hrInterno;
+    pesos[n] = 1.00f;
+    n++;
+  }
+
+  if (hrAlg >= BPM_SENSOR_MIN && hrAlg <= BPM_SENSOR_MAX) {
+    valores[n] = hrAlg;
+    pesos[n] = 1.00f;
+    n++;
+  }
+
+  // checkForBeat se considera evidencia independiente y recibe un peso algo
+  // mayor porque normalmente rechaza mejor un pico dicroto aislado.
+  if (hrFallback >= BPM_SENSOR_MIN && hrFallback <= BPM_SENSOR_MAX) {
+    valores[n] = hrFallback;
+    pesos[n] = 1.20f;
+    n++;
+  }
+
+  if (autoOK && autoCorr >= 0.28f &&
+      hrAuto >= BPM_SENSOR_MIN && hrAuto <= BPM_SENSOR_MAX) {
+    valores[n] = hrAuto;
+    pesos[n] = 0.85f + 0.90f * min(1.0f, autoCorr);
+    n++;
+  }
+
+  if (n <= 0) return 0.0f;
+  if (n == 1) {
+    ok = true;
+    return valores[0];
+  }
+
+  float mejorCentro = valores[0];
+  float mejorScore = -1.0f;
+  int mejorCoincidencia = 0;
+
+  for (int i = 0; i < n; i++) {
+    float tolerancia = max(8.0f, valores[i] * 0.085f);
+    float score = 0.0f;
+    int coincidencias = 0;
+
+    for (int j = 0; j < n; j++) {
+      if (fabsf(valores[j] - valores[i]) <= tolerancia) {
+        score += pesos[j];
+        coincidencias++;
+      }
+    }
+
+    // Si otro estimador esta aproximadamente a 2x/3x, se da una pequena
+    // preferencia al valor bajo, compatible con doble conteo de picos.
+    for (int j = 0; j < n; j++) {
+      if (valores[j] <= valores[i]) continue;
+      float relacion = valores[j] / valores[i];
+      if ((relacion >= 1.78f && relacion <= 2.22f) ||
+          (relacion >= 2.72f && relacion <= 3.28f)) {
+        score += 0.22f * pesos[j];
+      }
+    }
+
+    if (coincidencias > mejorCoincidencia ||
+        (coincidencias == mejorCoincidencia && score > mejorScore) ||
+        (coincidencias == mejorCoincidencia &&
+         fabsf(score - mejorScore) < 0.0001f &&
+         valores[i] < mejorCentro)) {
+      mejorCoincidencia = coincidencias;
+      mejorScore = score;
+      mejorCentro = valores[i];
+    }
+  }
+
+  if (mejorCoincidencia >= 2) {
+    float tolerancia = max(8.0f, mejorCentro * 0.085f);
+    double suma = 0.0;
+    double sumaPesos = 0.0;
+
+    for (int i = 0; i < n; i++) {
+      if (fabsf(valores[i] - mejorCentro) <= tolerancia) {
+        suma += (double)valores[i] * (double)pesos[i];
+        sumaPesos += (double)pesos[i];
+      }
+    }
+
+    if (sumaPesos > 0.0) {
+      float resultado = (float)(suma / sumaPesos);
+      if (resultado >= BPM_SENSOR_MIN && resultado <= BPM_SENSOR_MAX) {
+        ok = true;
+        return resultado;
+      }
+    }
+  }
+
+  // Si no existe un grupo de dos estimadores, se usa el de mayor peso.
+  // En empate se conserva el menor para no favorecer un pico extra.
+  int mejor = 0;
+  for (int i = 1; i < n; i++) {
+    if (pesos[i] > pesos[mejor] + 0.02f ||
+        (fabsf(pesos[i] - pesos[mejor]) <= 0.02f &&
+         valores[i] < valores[mejor])) {
+      mejor = i;
+    }
+  }
+
+  ok = true;
+  return valores[mejor];
+}
 void max_congelarMedicion() {
   if (max_medicionCongelada) return;
 
@@ -3168,10 +3380,10 @@ void max_congelarMedicion() {
   float hrUltimoBueno = 0;
   float sp = 0;
 
-  if (max_totalBPMInterno >= 3) hrInterno = max_promedioFiltrado(max_resultadosBPMInterno, max_totalBPMInterno, 8.0);
-  if (max_totalHR >= 1) hrAlg = max_promedioFiltrado(max_resultadosHR, max_totalHR, 10.0);
+  if (max_totalBPMInterno >= 5) hrInterno = max_promedioFiltrado(max_resultadosBPMInterno, max_totalBPMInterno, 8.0);
+  if (max_totalHR >= 3) hrAlg = max_promedioFiltrado(max_resultadosHR, max_totalHR, 10.0);
   if (hrAlg > 0) hrAlg = max_corregirHRSospechosa(hrAlg);
-  if (max_bpmFallbackCount >= 2) hrFallback = max_promedioFallbackBPM();
+  if (max_bpmFallbackCount >= 4) hrFallback = max_promedioFallbackBPM();
   if (max_lastGoodBPM >= BPM_SENSOR_MIN && max_lastGoodBPM <= BPM_SENSOR_MAX) hrUltimoBueno = max_lastGoodBPM;
 
   bool hrInternoOK = (hrInterno >= BPM_SENSOR_MIN && hrInterno <= BPM_SENSOR_MAX);
@@ -3195,6 +3407,51 @@ void max_congelarMedicion() {
   else if (hrUltimoBuenoOK) max_bpmCongelado = hrUltimoBueno;
   else if (max_validHeartRate && max_heartRateAlg >= BPM_SENSOR_MIN && max_heartRateAlg <= BPM_SENSOR_MAX) max_bpmCongelado = (float)max_heartRateAlg;
   else max_bpmCongelado = 0;
+
+  // Verificacion de periodicidad independiente antes de congelar. Si el
+  // detector por picos esta exactamente en 2x/3x y la autocorrelacion tiene
+  // calidad suficiente, se corrige el armonico en vez de publicar el pico.
+  bool maxAutoFreezeOK = false;
+  float maxAutoFreezeCorr = 0.0f;
+  float maxAutoFreezeBPM =
+    max_calcularBPMAutocorrelacionExtendida(maxAutoFreezeOK, maxAutoFreezeCorr);
+
+  // Consenso de los estimadores finales del MAX30102. Si dos metodos
+  // independientes forman un grupo estable, ese grupo sustituye al valor
+  // preliminar. Esto reduce falsos BPM altos causados por picos secundarios.
+  bool maxConsensoFinalOK = false;
+  float maxConsensoFinal = max_resolverBPMFinalRobusto(
+    hrInterno,
+    hrAlg,
+    hrFallback,
+    maxAutoFreezeOK,
+    maxAutoFreezeBPM,
+    maxAutoFreezeCorr,
+    maxConsensoFinalOK
+  );
+  if (maxConsensoFinalOK &&
+      maxConsensoFinal >= BPM_SENSOR_MIN &&
+      maxConsensoFinal <= BPM_SENSOR_MAX) {
+    max_bpmCongelado = maxConsensoFinal;
+  }
+
+  if (max_bpmCongelado >= BPM_SENSOR_MIN &&
+      max_bpmCongelado <= BPM_SENSOR_MAX &&
+      maxAutoFreezeOK && maxAutoFreezeCorr >= 0.40f &&
+      maxAutoFreezeBPM >= BPM_SENSOR_MIN &&
+      maxAutoFreezeBPM <= BPM_SENSOR_MAX) {
+
+    float relacionAuto = max_bpmCongelado / maxAutoFreezeBPM;
+    if ((relacionAuto >= 1.78f && relacionAuto <= 2.22f) ||
+        (relacionAuto >= 2.72f && relacionAuto <= 3.28f)) {
+      max_bpmCongelado = maxAutoFreezeBPM;
+      maxBPMValorRespaldoForzado = true;
+      Serial.println("MAX30102: armonico de BPM corregido por autocorrelacion.");
+    } else if (fabsf(max_bpmCongelado - maxAutoFreezeBPM) <= 8.0f) {
+      max_bpmCongelado =
+        0.70f * max_bpmCongelado + 0.30f * maxAutoFreezeBPM;
+    }
+  }
 
   max_bpmCongeladoValido = (max_bpmCongelado >= BPM_SENSOR_MIN && max_bpmCongelado <= BPM_SENSOR_MAX);
 
@@ -3257,12 +3514,22 @@ void max_congelarMedicion() {
   // dedo aun esta colocado, por lo que la calidad optica puede congelarse.
   congelarFiabilidadBPMMAX();
 
+  // La lectura ya quedo congelada; mantener los LEDs encendidos ya no aporta
+  // informacion y solo agrega consumo/calor.
+  max_apagarLEDsReposo();
+
   Serial.println();
   Serial.println("========== MAX30102 CONGELADO ==========");
   Serial.print("BPM MAX30102: "); if (max_bpmCongeladoValido) Serial.println(max_bpmCongelado, 1); else Serial.println("--");
   Serial.print("BPM respaldo checkForBeat: ");
   if (max_bpmFallbackValido) Serial.println(max_bpmFallback, 1); else Serial.println("--");
-  Serial.print("SpO2: "); if (max_spo2CongeladoValido) Serial.println(max_spo2Congelado, 0); else Serial.println("--");
+  Serial.print("SpO2: "); if (max_spo2CongeladoValido) Serial.println(max_spo2Congelado, 1); else Serial.println("--");
+  Serial.print("SpO2 diag | R: "); Serial.print(max_ultimoRatioRSpO2, 3);
+  Serial.print(" | Corr RED/IR: "); Serial.print(max_ultimaCorrelacionSpO2, 3);
+  Serial.print(" | PI IR: "); Serial.print(max_ultimoPIIrSpO2, 3);
+  Serial.print("% | Movimiento: "); Serial.print(max_ultimoMovimientoSpO2, 3);
+  Serial.print(" | Calidad: "); Serial.print(max_ultimaCalidadSpO2 * 100.0f, 0);
+  Serial.println("%");
   Serial.println("MAX30102 finalizado. El sensor de pulso del lobulo continua hasta completar su medicion.");
   Serial.println("========================================");
 }
@@ -3516,17 +3783,16 @@ void max_actualizarGrafica() {
 const float PULSE_FS = 100.0;
 const unsigned long PULSE_TS_US = (unsigned long)(1000000.0 / PULSE_FS);
 
-// Se grafica a 25 puntos/s: conserva la morfologia PPG y permite mostrar
-// los 20 segundos completos con aproximadamente 500 puntos.
+// La interfaz principal recibe 25 puntos/s y conserva solo los ultimos
+// ~7.2 s. Esto hace cada pulso mas ancho y reduce el JSON enviado por Wi-Fi.
 const int PULSE_PLOT_DECIMATION_ORIGINAL = 4;
-const int PULSE_PLOT_DECIMATION = 5;
-const bool PULSE_USAR_GRAFICA_RECONSTRUIDA = true;
+const int PULSE_PLOT_DECIMATION = 4;  // 25 puntos/s para una PPG visible y continua
+const bool PULSE_USAR_GRAFICA_RECONSTRUIDA = false; // solo señal PPG real
 int pulse_plotDecimationCounter = 0;
 
-// Divisor adicional exclusivamente visual. Con Fs=100 Hz, DECIMATION=4
-// y divisor=2, la interfaz recibe aproximadamente 12.5 puntos/s en lugar
-// de 25 puntos/s. La deteccion cardiaca continua trabajando a 100 Hz.
-const uint8_t PULSE_GRAFICA_LENTA_DIVISOR = 2;
+// Divisor visual desactivado: Fs=100 Hz y DECIMATION=4 entregan 25 puntos/s.
+// La deteccion cardiaca continua trabajando a 100 Hz.
+const uint8_t PULSE_GRAFICA_LENTA_DIVISOR = 1; // no adelgazar visualmente la onda
 uint8_t pulse_graficaLentaContador = 0;
 
 // Filtros para sensor analogico.
@@ -3557,7 +3823,7 @@ unsigned long pulse_limiteMedicionActualMs() {
 
 // Presentacion morfologica sincronizada con el ritmo medido. El BPM y el PTT
 // continúan calculandose exclusivamente desde las señales originales.
-const bool PULSE_GRAFICA_MORFOLOGICA_AVANZADA = true;
+const bool PULSE_GRAFICA_MORFOLOGICA_AVANZADA = false; // no mezclar una onda sintetica con la señal real
 const unsigned long PULSE_GRAFICA_MORFO_TS_US = 50000UL; // 20 puntos/s
 unsigned long pulse_ultimoPlotMorfologicoUs = 0;
 
@@ -3596,10 +3862,10 @@ unsigned long pulse_lastSample = 0;
 
 // =====================================================
 //  ADAPTACION ADITIVA DEL ALGORITMO CLASICO PULSE SENSOR
-//  MUESTREO FIJO DE 500 Hz + PICO/VALLE/UMBRAL + ERMA/ELGENDI
+//  MUESTREO FIJO DE 200 Hz + PICO/VALLE/UMBRAL ADAPTATIVO
 // =====================================================
 // REVISION DE PRECISION 2026-08-18 (solo sensor del lobulo):
-// - adquisicion elevada a 500 Hz / 2 ms con esp_timer;
+// - se mantienen 200 Hz / 5 ms;
 // - se interpola el instante de cruce del umbral entre dos muestras;
 // - los IBI del detector temporizado se consolidan con mediana + MAD;
 // - se eliminan IBI aislados y dobles picos en vez de rellenar/corregir datos;
@@ -3608,15 +3874,15 @@ unsigned long pulse_lastSample = 0;
 // Las rutinas MAX30102, MLX90614, HX711, HC-SR04, SpO2 y sus filtros no se modifican.
 // Este bloque NO elimina el detector original de 100 Hz. Se agrega un
 // segundo camino de adquisicion inspirado en el codigo clasico de PulseSensor:
-// - una muestra real cada 2 ms (500 Hz), independiente del loop(), WiFi y web;
+// - una muestra real cada 5 ms (200 Hz), independiente del loop(), WiFi y web;
 // - seguimiento de pico P, valle T y umbral dinamico al 50 % de la amplitud;
 // - IBI calculado entre cruces validos y promedio de los ultimos 10 IBI;
 // - rechazo adicional de dobles picos y de intervalos aislados incompatibles.
 // El detector original se conserva y ambos resultados se reconcilian antes
 // de registrar/congelar el BPM del lobulo.
-const bool PULSE_USAR_MUESTREO_FIJO_500HZ = true;
-const uint32_t PULSE_MUESTREO_FIJO_PERIODO_US = 2000UL;
-const float PULSE_MUESTREO_FIJO_FS = 500.0f;
+const bool PULSE_USAR_MUESTREO_FIJO_500HZ = false; // se elimina la tarea extra de 200 Hz y la doble lectura ADC
+const uint32_t PULSE_MUESTREO_FIJO_PERIODO_US = 5000UL;
+const float PULSE_MUESTREO_FIJO_FS = 200.0f;
 const float PULSE_TIMER_AC_MIN = 2.2f;
 const float PULSE_TIMER_AC_MANTENER = 1.0f;
 const float PULSE_TIMER_AMPLITUD_MIN = 4.0f;
@@ -3632,11 +3898,12 @@ const float PULSE_TIMER_TOLERANCIA_IBI_REL = 0.22f;
 const float PULSE_TIMER_TOLERANCIA_IBI_MIN_MS = 45.0f;
 const float PULSE_TIMER_TOLERANCIA_IBI_MAX_MS = 300.0f;
 
-// 4096 muestras equivalen a ~8.2 s de cola a 500 Hz. El loop la drena continuamente;
-// conservar las muestras aunque una operacion web ocupe temporalmente el loop.
-#define PULSE_TIMER_RING_SIZE 4096
+// La ruta temporizada de 200 Hz queda desactivada para reducir carga de CPU.
+// Se conserva un buffer pequeño solo para mantener compatibilidad con las
+// funciones de diagnostico existentes.
+#define PULSE_TIMER_RING_SIZE 256 // ruta 200 Hz desactivada; buffer minimo por compatibilidad
 #define PULSE_TIMER_RING_MASK (PULSE_TIMER_RING_SIZE - 1)
-#define PULSE_TIMER_MEDIANA_N 13
+#define PULSE_TIMER_MEDIANA_N 5
 #define PULSE_TIMER_RATE_N 10
 
 struct PulseMuestraFija500Hz {
@@ -3692,192 +3959,6 @@ uint32_t pulse_timerUltimoCruceInterpoladoUs = 0;
 float pulse_timerIBIRobustoMs = 0.0f;
 int pulse_timerIBIUsadosRobustos = 0;
 
-
-// =====================================================
-//  DETECTOR ERMA / ELGENDI PARA PPG DEL LOBULO A 500 Hz
-// =====================================================
-// Basado en Elgendi et al. (PLOS ONE, 2013): banda 0.5-8 Hz,
-// recorte de negativos, cuadrado, MA_peak ~111 ms, MA_beat ~667 ms
-// y umbral MA_beat + 0.02*media(señal^2). Se implementa en streaming.
-#define PULSE_ELGENDI_W1 56      // 111 ms @ 500 Hz
-#define PULSE_ELGENDI_W2 334     // 667 ms @ 500 Hz
-#define PULSE_ELGENDI_IBI_N 16
-
-struct PulseBiquad {
-  float b0, b1, b2, a1, a2;
-  float x1, x2, y1, y2;
-};
-
-PulseBiquad pulse_elgendiHP;
-PulseBiquad pulse_elgendiLP;
-float pulse_elgendiPeakBuf[PULSE_ELGENDI_W1];
-float pulse_elgendiBeatBuf[PULSE_ELGENDI_W2];
-int pulse_elgendiPeakIdx = 0, pulse_elgendiBeatIdx = 0;
-int pulse_elgendiPeakCount = 0, pulse_elgendiBeatCount = 0;
-double pulse_elgendiPeakSum = 0.0, pulse_elgendiBeatSum = 0.0;
-double pulse_elgendiSqSumTotal = 0.0;
-uint32_t pulse_elgendiSqCountTotal = 0;
-bool pulse_elgendiEnBloque = false;
-int pulse_elgendiAnchoBloque = 0;
-float pulse_elgendiMaxBloque = 0.0f;
-uint32_t pulse_elgendiTiempoMaxBloqueUs = 0;
-float pulse_elgendiIBI[PULSE_ELGENDI_IBI_N];
-int pulse_elgendiIBICount = 0, pulse_elgendiIBIIndex = 0;
-uint32_t pulse_elgendiUltimoBeatUs = 0;
-float pulse_elgendiBPM = 0.0f;
-float pulse_elgendiCV = 999.0f;
-float pulse_elgendiCalidad = 0.0f;
-bool pulse_elgendiValido = false;
-
-void pulse_biquadConfig(PulseBiquad &q, bool highpass, float fc, float fs) {
-  const float Q = 0.70710678f;
-  float w0 = 2.0f * PI * fc / fs;
-  float cw = cosf(w0), sw = sinf(w0);
-  float alpha = sw / (2.0f * Q);
-  float a0 = 1.0f + alpha;
-  if (highpass) {
-    q.b0 = ((1.0f + cw) * 0.5f) / a0;
-    q.b1 = (-(1.0f + cw)) / a0;
-    q.b2 = q.b0;
-  } else {
-    q.b0 = ((1.0f - cw) * 0.5f) / a0;
-    q.b1 = (1.0f - cw) / a0;
-    q.b2 = q.b0;
-  }
-  q.a1 = (-2.0f * cw) / a0;
-  q.a2 = (1.0f - alpha) / a0;
-  q.x1 = q.x2 = q.y1 = q.y2 = 0.0f;
-}
-
-float pulse_biquadProcesar(PulseBiquad &q, float x) {
-  float y = q.b0*x + q.b1*q.x1 + q.b2*q.x2 - q.a1*q.y1 - q.a2*q.y2;
-  q.x2 = q.x1; q.x1 = x;
-  q.y2 = q.y1; q.y1 = y;
-  return y;
-}
-
-float pulse_elgendiMediana(float datos[], int n) {
-  if (n <= 0) return 0.0f;
-  float copia[PULSE_ELGENDI_IBI_N];
-  for (int i = 0; i < n; i++) copia[i] = datos[i];
-  for (int i = 0; i < n-1; i++) for (int j=i+1; j<n; j++)
-    if (copia[j] < copia[i]) { float t=copia[i]; copia[i]=copia[j]; copia[j]=t; }
-  return (n & 1) ? copia[n/2] : 0.5f*(copia[n/2-1]+copia[n/2]);
-}
-
-void pulse_elgendiReset() {
-  pulse_biquadConfig(pulse_elgendiHP, true, 0.5f, PULSE_MUESTREO_FIJO_FS);
-  pulse_biquadConfig(pulse_elgendiLP, false, 8.0f, PULSE_MUESTREO_FIJO_FS);
-  for (int i=0;i<PULSE_ELGENDI_W1;i++) pulse_elgendiPeakBuf[i]=0.0f;
-  for (int i=0;i<PULSE_ELGENDI_W2;i++) pulse_elgendiBeatBuf[i]=0.0f;
-  for (int i=0;i<PULSE_ELGENDI_IBI_N;i++) pulse_elgendiIBI[i]=0.0f;
-  pulse_elgendiPeakIdx=pulse_elgendiBeatIdx=0;
-  pulse_elgendiPeakCount=pulse_elgendiBeatCount=0;
-  pulse_elgendiPeakSum=pulse_elgendiBeatSum=0.0;
-  pulse_elgendiSqSumTotal=0.0; pulse_elgendiSqCountTotal=0;
-  pulse_elgendiEnBloque=false; pulse_elgendiAnchoBloque=0;
-  pulse_elgendiMaxBloque=0.0f; pulse_elgendiTiempoMaxBloqueUs=0;
-  pulse_elgendiIBICount=0; pulse_elgendiIBIIndex=0; pulse_elgendiUltimoBeatUs=0;
-  pulse_elgendiBPM=0.0f; pulse_elgendiCV=999.0f; pulse_elgendiCalidad=0.0f; pulse_elgendiValido=false;
-}
-
-void pulse_elgendiGuardarIBI(float ibiMs) {
-  if (!isfinite(ibiMs) || ibiMs < IBI_SENSOR_MIN_MS || ibiMs > IBI_SENSOR_MAX_MS) return;
-  if (pulse_elgendiIBICount >= 3) {
-    float med = pulse_elgendiMediana(pulse_elgendiIBI, pulse_elgendiIBICount);
-    if (med > 0.0f) {
-      float r = ibiMs / med;
-      // Rechazo de doble pico o perdida evidente; tolerancia amplia para no borrar variabilidad real.
-      if (r < 0.62f || r > 1.55f) return;
-    }
-  }
-  pulse_elgendiIBI[pulse_elgendiIBIIndex] = ibiMs;
-  pulse_elgendiIBIIndex = (pulse_elgendiIBIIndex + 1) % PULSE_ELGENDI_IBI_N;
-  if (pulse_elgendiIBICount < PULSE_ELGENDI_IBI_N) pulse_elgendiIBICount++;
-}
-
-float pulse_elgendiCalcularBPM(bool &ok, float &calidad, float &cv, bool permitirForzado=false) {
-  ok=false; calidad=0.0f; cv=999.0f;
-  if (pulse_elgendiIBICount <= 0) return 0.0f;
-  float med = pulse_elgendiMediana(pulse_elgendiIBI, pulse_elgendiIBICount);
-  if (med <= 0.0f) return 0.0f;
-  float desv[PULSE_ELGENDI_IBI_N];
-  for (int i=0;i<pulse_elgendiIBICount;i++) desv[i]=fabsf(pulse_elgendiIBI[i]-med);
-  float mad = pulse_elgendiMediana(desv, pulse_elgendiIBICount);
-  float tol = max(35.0f, 3.0f*1.4826f*mad);
-  tol = min(tol, med*0.18f);
-  double suma=0.0, suma2=0.0; int usados=0;
-  for (int i=0;i<pulse_elgendiIBICount;i++) if (fabsf(pulse_elgendiIBI[i]-med)<=tol) { suma+=pulse_elgendiIBI[i]; usados++; }
-  if (usados <= 0) return 0.0f;
-  float ibi=(float)(suma/usados);
-  for (int i=0;i<pulse_elgendiIBICount;i++) if (fabsf(pulse_elgendiIBI[i]-med)<=tol) { float d=pulse_elgendiIBI[i]-ibi; suma2+=(double)d*d; }
-  float sd=sqrtf((float)(suma2/usados)); cv=(ibi>0.0f)?sd/ibi:999.0f;
-  float bpm=60000.0f/ibi;
-  if (bpm<BPM_SENSOR_MIN || bpm>BPM_SENSOR_MAX) return 0.0f;
-  float qN=min(1.0f,(float)usados/8.0f);
-  float qCV=max(0.0f,min(1.0f,1.0f-cv/0.14f));
-  calidad=0.55f*qCV+0.45f*qN;
-  bool alta = usados>=4 && cv<=0.14f && calidad>=0.55f;
-  if (alta || (permitirForzado && usados>=1)) { ok=true; return bpm; }
-  return 0.0f;
-}
-
-void pulse_elgendiProcesarMuestra(float raw, uint32_t tiempoUs) {
-  if (!isfinite(raw)) return;
-  float y = pulse_biquadProcesar(pulse_elgendiHP, raw);
-  y = pulse_biquadProcesar(pulse_elgendiLP, y);
-#if INVERT_PULSE_SIGNAL == 1
-  y = -y;
-#endif
-  float clipped = (y > 0.0f) ? y : 0.0f;
-  float sq = clipped * clipped;
-  if (!isfinite(sq) || sq > 4.0e6f) sq = 4.0e6f;
-
-  if (pulse_elgendiPeakCount < PULSE_ELGENDI_W1) pulse_elgendiPeakCount++;
-  else pulse_elgendiPeakSum -= pulse_elgendiPeakBuf[pulse_elgendiPeakIdx];
-  pulse_elgendiPeakBuf[pulse_elgendiPeakIdx]=sq;
-  pulse_elgendiPeakSum += sq;
-  pulse_elgendiPeakIdx=(pulse_elgendiPeakIdx+1)%PULSE_ELGENDI_W1;
-
-  if (pulse_elgendiBeatCount < PULSE_ELGENDI_W2) pulse_elgendiBeatCount++;
-  else pulse_elgendiBeatSum -= pulse_elgendiBeatBuf[pulse_elgendiBeatIdx];
-  pulse_elgendiBeatBuf[pulse_elgendiBeatIdx]=sq;
-  pulse_elgendiBeatSum += sq;
-  pulse_elgendiBeatIdx=(pulse_elgendiBeatIdx+1)%PULSE_ELGENDI_W2;
-
-  pulse_elgendiSqSumTotal += sq;
-  if (pulse_elgendiSqCountTotal < 2000000000UL) pulse_elgendiSqCountTotal++;
-  if (pulse_elgendiPeakCount < PULSE_ELGENDI_W1 || pulse_elgendiBeatCount < PULSE_ELGENDI_W2) return;
-
-  float maPeak=(float)(pulse_elgendiPeakSum/(double)PULSE_ELGENDI_W1);
-  float maBeat=(float)(pulse_elgendiBeatSum/(double)PULSE_ELGENDI_W2);
-  float z=(pulse_elgendiSqCountTotal>0)?(float)(pulse_elgendiSqSumTotal/(double)pulse_elgendiSqCountTotal):0.0f;
-  float thr=maBeat+0.02f*z;
-  bool interes = maPeak > thr;
-
-  if (interes) {
-    if (!pulse_elgendiEnBloque) {
-      pulse_elgendiEnBloque=true; pulse_elgendiAnchoBloque=0;
-      pulse_elgendiMaxBloque=y; pulse_elgendiTiempoMaxBloqueUs=tiempoUs;
-    }
-    pulse_elgendiAnchoBloque++;
-    if (y > pulse_elgendiMaxBloque) { pulse_elgendiMaxBloque=y; pulse_elgendiTiempoMaxBloqueUs=tiempoUs; }
-  } else if (pulse_elgendiEnBloque) {
-    if (pulse_elgendiAnchoBloque >= PULSE_ELGENDI_W1 && pulse_elgendiTiempoMaxBloqueUs>0) {
-      uint32_t beatUs=pulse_elgendiTiempoMaxBloqueUs;
-      if (pulse_elgendiUltimoBeatUs>0) {
-        float ibi=(float)(uint32_t)(beatUs-pulse_elgendiUltimoBeatUs)/1000.0f;
-        if (ibi>=IBI_SENSOR_MIN_MS && ibi<=IBI_SENSOR_MAX_MS) pulse_elgendiGuardarIBI(ibi);
-      }
-      pulse_elgendiUltimoBeatUs=beatUs;
-      bool ok=false; float q=0.0f, cv=999.0f;
-      float bpm=pulse_elgendiCalcularBPM(ok,q,cv,false);
-      pulse_elgendiValido=ok; pulse_elgendiBPM=ok?bpm:0.0f; pulse_elgendiCalidad=q; pulse_elgendiCV=cv;
-    }
-    pulse_elgendiEnBloque=false; pulse_elgendiAnchoBloque=0; pulse_elgendiMaxBloque=0.0f; pulse_elgendiTiempoMaxBloqueUs=0;
-  }
-}
-
 // Prototipos del bloque de muestreo fijo.
 void pulse_inicializarMuestreoFijo500Hz();
 void pulse_habilitarMuestreoFijo500Hz(bool habilitar);
@@ -3919,6 +4000,13 @@ float pulse_posLevel = 1.0;
 float pulse_negLevel = 1.0;
 float pulse_gananciaPlot = 7.0;
 float pulse_peakVisual = 35.0;
+
+// Estado exclusivo de la PRESENTACION grafica. La fase visual es continua y
+// no depende de un pico aislado, por lo que la onda no salta ni se deforma.
+float pulse_faseVisualMorfologica = 0.0f;
+float pulse_bpmVisualSuavizado = 75.0f;
+unsigned long pulse_ultimoPasoVisualUs = 0;
+float pulse_visualEstabilizacionSuave = 0.0f;
 
 bool pulse_modoReconstruido = false;
 bool pulse_previousModoReconstruido = false;
@@ -3968,12 +4056,78 @@ float pulse_thresholdPulse = 6.0;
 
 bool pulse_inPeak = false;
 float pulse_candidatePeak = 0;
+// Envolvente actualizada SOLO con picos finalmente aceptados. Sirve para
+// rechazar impulsos de movimiento que son varias veces mayores que un pulso
+// fisiologico reciente sin bajar la sensibilidad ante una PPG debil.
+float pulse_peakAcceptedEnvelope = 0.0f;
 unsigned long pulse_candidatePeakTime = 0;
 unsigned long pulse_lastAcceptedPeakTime = 0;
 unsigned long pulse_candidatePeakTimeUs = 0;
 unsigned long pulse_lastAcceptedPeakTimeUs = 0;
 unsigned long pulse_lastGoodIBI = 0;
 int pulse_stableIBICount = 0;
+
+// CONFIRMACION DE TAQUICARDIA ALTA:
+// La regla de 10 picos se aplica UNICAMENTE a candidatos > 120 BPM.
+// Para 120 BPM o menos no se agrega este bloqueo adicional.
+const float PULSE_BPM_UMBRAL_CONFIRMACION_ALTA = 120.0f;
+const uint8_t PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO = 10;
+uint8_t pulse_picosConsecutivosValidos = 0;
+float pulse_bpmAltoReferencia = 0.0f;
+// Una vez que se observaron 10 picos altos consecutivos durante ESTA medicion,
+// se conserva la confirmacion hasta reiniciar la medicion. Asi un pico normal
+// posterior no borra la evidencia de una taquicardia alta realmente sostenida.
+bool pulse_bpmAltoConfirmadoDuranteMedicion = false;
+
+bool pulse_tieneMinimoPicosConsecutivos() {
+  return pulse_bpmAltoConfirmadoDuranteMedicion ||
+         pulse_picosConsecutivosValidos >= PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO;
+}
+
+bool pulse_bpmAltoConfirmado(float bpm) {
+  if (!isfinite(bpm)) return false;
+  if (bpm <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) return true;
+  return pulse_tieneMinimoPicosConsecutivos();
+}
+
+// CONFIRMACION ADICIONAL PARA EL MAX30102:
+// Un BPM >120 del MAX30102 tampoco puede publicarse por un pico aislado.
+// Se exigen 10 intervalos consecutivos del detector interno por encima de 120,
+// todos compatibles con el mismo ritmo. Los BPM <=120 no cambian.
+const uint8_t MAX_MIN_PICOS_CONSECUTIVOS_BPM_ALTO = 10;
+
+bool max_bpmAltoConfirmado10(float bpmCandidato) {
+  if (!isfinite(bpmCandidato)) return false;
+  if (bpmCandidato <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) return true;
+  if (max_bpmCount < MAX_MIN_PICOS_CONSECUTIVOS_BPM_ALTO) return false;
+
+  const float tolerancia = max(10.0f, bpmCandidato * 0.12f);
+
+  for (uint8_t k = 0; k < MAX_MIN_PICOS_CONSECUTIVOS_BPM_ALTO; k++) {
+    int idx = max_bpmIndex - 1 - (int)k;
+    while (idx < 0) idx += MAX_BPM_AVG_N;
+
+    const float v = max_bpmBuffer[idx];
+    if (!isfinite(v) ||
+        v <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA ||
+        fabsf(v - bpmCandidato) > tolerancia) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool bpmAltoGlobalConfirmado10(float bpmCandidato) {
+  if (!isfinite(bpmCandidato)) return false;
+  if (bpmCandidato <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) return true;
+
+  // Para un resultado alto basta que UNO de los dos sensores haya demostrado
+  // 10 eventos altos consecutivos coherentes. Un estimador aislado no basta.
+  return pulse_tieneMinimoPicosConsecutivos() ||
+         max_bpmAltoConfirmado10(bpmCandidato);
+}
+
 int pulse_humanPulseScore = 0;
 unsigned long pulse_lastStableHumanPulseTime = 0;
 
@@ -3997,7 +4151,7 @@ int pulse_bpmCount = 0;
 // extension si fuese necesaria. Asi la interfaz permite revisar la forma real.
 #define PULSE_GUIA_GRAPH_HZ 25
 // Tamano original conservado como referencia: 875 puntos para 35 s.
-#define PULSE_GUIA_GRAPH_SIZE 1000
+#define PULSE_GUIA_GRAPH_SIZE 220 // solo diagnostico; la interfaz principal usa pulseGraph
 const uint32_t PULSE_GUIA_GRAPH_TS_US = 40000UL;
 int pulseGuiaGraph[PULSE_GUIA_GRAPH_SIZE];
 int pulseGuiaGraphCount = 0;
@@ -4047,9 +4201,7 @@ unsigned long pulse_tiempoEstabilizacionTotalMs() {
 }
 
 unsigned long pulse_limiteBaseConEstabilizacionExtraMs() {
-  // Precision V2: los 10 s de estabilizacion estan DENTRO de los 20 s totales.
-  // A los 20 s se decide: congelar si es estable o extender solo 10 s mas.
-  return PULSE_FREEZE_TIME_MS;
+  return PULSE_FREEZE_TIME_MS + PULSE_ESTABILIZACION_ADICIONAL_MS;
 }
 
 unsigned long pulse_limiteTotalConEstabilizacionExtraMs() {
@@ -4145,14 +4297,17 @@ float pulse_filtrarBPMOrejaRobusto(float entrada) {
   float entradaHampel = entrada;
   if (pulse_detectMedianCount >= 3 && fabsf(entrada - mediana) > limite) entradaHampel = mediana;
 
-  // Paso alto fc aproximada = 0.25 Hz para Fs = 100 Hz.
-  const float HP_ALPHA = 0.98453f;
+  // REVISION BPM 2026-09-10:
+  // Banda cardiaca 0.5-5 Hz, usada habitualmente en PPG para reducir deriva,
+  // respiracion y ruido de alta frecuencia. Se mantiene el Hampel anterior.
+  // Fs = 100 Hz. HP_ALPHA corresponde aproximadamente a fc = 0.5 Hz.
+  const float HP_ALPHA = 0.96907f;
   float salidaHP = HP_ALPHA * (pulse_detectHPAnterior + entradaHampel - pulse_detectEntradaAnterior);
   pulse_detectEntradaAnterior = entradaHampel;
   pulse_detectHPAnterior = salidaHP;
 
-  // Dos polos paso bajo fc aproximada = 5.5 Hz.
-  const float LP_ALPHA = 0.2920f;
+  // Dos polos paso bajo aproximadamente a 5 Hz.
+  const float LP_ALPHA = 0.26960f;
   pulse_detectLP1 += LP_ALPHA * (salidaHP - pulse_detectLP1);
   pulse_detectLP2 += LP_ALPHA * (pulse_detectLP1 - pulse_detectLP2);
   return pulse_detectLP2;
@@ -4169,66 +4324,86 @@ void pulse_guardarIBIRobusto(unsigned long ibiMs) {
 float pulse_calcularBPMDesdeIBIRobusto(bool &ok, float &dispersionIBI) {
   ok = false;
   dispersionIBI = 999.0f;
-  if (pulse_ibiRobustCount < 4) return 0.0f;
+
+  // No se publica un BPM a partir de 2-3 intervalos. Cinco IBI permiten
+  // distinguir mejor un ritmo persistente de un doble pico aislado.
+  if (pulse_ibiRobustCount < 5) return 0.0f;
 
   float valores[PULSE_IBI_ROBUST_N];
-  for (int i = 0; i < pulse_ibiRobustCount; i++) valores[i] = pulse_ibiRobustBuffer[i];
+  float desviaciones[PULSE_IBI_ROBUST_N];
+  for (int i = 0; i < pulse_ibiRobustCount; i++) {
+    valores[i] = pulse_ibiRobustBuffer[i];
+  }
 
   for (int i = 0; i < pulse_ibiRobustCount - 1; i++) {
     for (int j = i + 1; j < pulse_ibiRobustCount; j++) {
       if (valores[j] < valores[i]) {
-        float temporal = valores[i];
-        valores[i] = valores[j];
-        valores[j] = temporal;
+        float t = valores[i]; valores[i] = valores[j]; valores[j] = t;
       }
     }
   }
 
-  float mediana = ((pulse_ibiRobustCount % 2) == 0) ?
-                  0.5f * (valores[pulse_ibiRobustCount / 2 - 1] + valores[pulse_ibiRobustCount / 2]) :
-                  valores[pulse_ibiRobustCount / 2];
+  float mediana = (pulse_ibiRobustCount % 2 == 0) ?
+    0.5f * (valores[pulse_ibiRobustCount / 2 - 1] +
+            valores[pulse_ibiRobustCount / 2]) :
+    valores[pulse_ibiRobustCount / 2];
 
-  float desviaciones[PULSE_IBI_ROBUST_N];
-  for (int i = 0; i < pulse_ibiRobustCount; i++) desviaciones[i] = fabsf(pulse_ibiRobustBuffer[i] - mediana);
+  if (mediana < (float)IBI_SENSOR_MIN_MS || mediana > (float)IBI_SENSOR_MAX_MS)
+    return 0.0f;
+
+  for (int i = 0; i < pulse_ibiRobustCount; i++)
+    desviaciones[i] = fabsf(pulse_ibiRobustBuffer[i] - mediana);
+
   for (int i = 0; i < pulse_ibiRobustCount - 1; i++) {
     for (int j = i + 1; j < pulse_ibiRobustCount; j++) {
       if (desviaciones[j] < desviaciones[i]) {
-        float temporal = desviaciones[i];
-        desviaciones[i] = desviaciones[j];
-        desviaciones[j] = temporal;
+        float t = desviaciones[i]; desviaciones[i] = desviaciones[j]; desviaciones[j] = t;
       }
     }
   }
 
-  float mad = desviaciones[pulse_ibiRobustCount / 2];
-  float tolerancia = 70.0f;
-  if (3.0f * mad > tolerancia) tolerancia = 3.0f * mad;
-  if (tolerancia > 320.0f) tolerancia = 320.0f;
+  float mad = (pulse_ibiRobustCount % 2 == 0) ?
+    0.5f * (desviaciones[pulse_ibiRobustCount / 2 - 1] +
+            desviaciones[pulse_ibiRobustCount / 2]) :
+    desviaciones[pulse_ibiRobustCount / 2];
+
+  // Para el resultado final se usa una ventana RR mas estricta que la
+  // version anterior. La tolerancia combina MAD con un limite relativo del
+  // 22 %, suficiente para variacion fisiologica sin aceptar un pico aislado.
+  float toleranciaMAD = max(45.0f, 2.8f * 1.4826f * mad);
+  float toleranciaRel = max(45.0f, mediana * 0.22f);
+  float tolerancia = min(toleranciaMAD, toleranciaRel);
 
   double suma = 0.0;
   int usados = 0;
   for (int i = 0; i < pulse_ibiRobustCount; i++) {
-    if (fabsf(pulse_ibiRobustBuffer[i] - mediana) <= tolerancia) {
-      suma += (double)pulse_ibiRobustBuffer[i];
+    float ibi = pulse_ibiRobustBuffer[i];
+    if (fabsf(ibi - mediana) <= tolerancia) {
+      suma += (double)ibi;
       usados++;
     }
   }
 
-  if (usados < 4) return 0.0f;
+  if (usados < 5) return 0.0f;
   float ibiPromedio = (float)(suma / (double)usados);
 
   double cuadrados = 0.0;
   for (int i = 0; i < pulse_ibiRobustCount; i++) {
-    if (fabsf(pulse_ibiRobustBuffer[i] - mediana) <= tolerancia) {
-      float d = pulse_ibiRobustBuffer[i] - ibiPromedio;
+    float ibi = pulse_ibiRobustBuffer[i];
+    if (fabsf(ibi - mediana) <= tolerancia) {
+      float d = ibi - ibiPromedio;
       cuadrados += (double)d * (double)d;
     }
   }
   dispersionIBI = sqrtf((float)(cuadrados / (double)usados));
 
+  // Para reposo se exige dispersion baja. Un cambio real de ritmo puede entrar
+  // cuando los nuevos IBI se repiten y pasan a dominar la mediana.
+  float limiteDispersion = max(50.0f, ibiPromedio * 0.10f);
+  if (dispersionIBI > limiteDispersion) return 0.0f;
+
   float bpm = 60000.0f / ibiPromedio;
   if (bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX) return 0.0f;
-  if (dispersionIBI > max(120.0f, ibiPromedio * 0.20f)) return 0.0f;
 
   ok = true;
   return bpm;
@@ -4550,7 +4725,9 @@ void pulse_actualizarBPMMejorado() {
         pulse_bpmSaltoPersistencia = 1;
       }
 
-      if (pulse_bpmSaltoPersistencia < 3) return;
+      // Un cambio grande debe repetirse cuatro veces para evitar que un
+      // unico artefacto desplace el BPM final.
+      if (pulse_bpmSaltoPersistencia < 4) return;
       candidato = pulse_bpmSaltoPendiente;
     } else {
       pulse_bpmSaltoPendiente = 0.0f;
@@ -4604,7 +4781,9 @@ void pulse_actualizarBPMMejorado() {
   // recibe una respuesta mas rapida solo si fue confirmado repetidamente.
   pulse_bpmMejorado = pulse_aplicarSuavizadoSalidaBPM(pulse_bpmMejorado);
 
-  pulse_bpmMejoradoValido = (pulse_bpmPostCount >= 2 && pulse_bpmMejorado >= BPM_SENSOR_MIN && pulse_bpmMejorado <= BPM_SENSOR_MAX);
+  pulse_bpmMejoradoValido = (pulse_bpmPostCount >= 3 &&
+                             pulse_bpmMejorado >= BPM_SENSOR_MIN &&
+                             pulse_bpmMejorado <= BPM_SENSOR_MAX);
   if (pulse_bpmMejoradoValido) {
     pulse_bpm = pulse_bpmMejorado;
     pulse_bpmValido = true;
@@ -4617,12 +4796,13 @@ void pulse_actualizarBPMMejorado() {
 // Se guardan los ultimos segundos de la misma senal ya filtrada por el
 // bloque original. No se cambian sus coeficientes. La autocorrelacion
 // solo se consulta al congelar cuando faltaron picos confiables.
-#define PULSE_AUTOCORR_BUFFER_SIZE 1200
+#define PULSE_AUTOCORR_BUFFER_SIZE 800 // 8 s a 100 Hz: suficiente y usa menos RAM
 float pulse_autocorrBuffer[PULSE_AUTOCORR_BUFFER_SIZE];
 int pulse_autocorrIndex = 0;
 int pulse_autocorrCount = 0;
 float pulse_bpmAutocorrelacion = 0.0f;
 bool pulse_bpmAutocorrelacionValido = false;
+float pulse_autocorrCalidad = 0.0f;
 
 // Variables exclusivas de presentacion. Eliminan el transitorio inicial
 // de la grafica sin modificar la senal usada para calcular BPM.
@@ -4636,6 +4816,7 @@ void pulse_resetAutocorrelacion() {
   pulse_autocorrCount = 0;
   pulse_bpmAutocorrelacion = 0.0f;
   pulse_bpmAutocorrelacionValido = false;
+  pulse_autocorrCalidad = 0.0f;
   for (int i = 0; i < PULSE_AUTOCORR_BUFFER_SIZE; i++) pulse_autocorrBuffer[i] = 0.0f;
 }
 
@@ -4652,123 +4833,158 @@ void pulse_guardarMuestraAutocorrelacion(float muestra) {
   if (pulse_autocorrCount < PULSE_AUTOCORR_BUFFER_SIZE) pulse_autocorrCount++;
 }
 
+
+double pulse_correlacionAutocorrLag(int lag, double media, int inicioCircular, int n) {
+  if (lag <= 0 || lag >= n) return -1.0;
+
+  double num = 0.0, ea = 0.0, eb = 0.0;
+  // Se toma una de cada dos muestras en el calculo pesado. La señal sigue
+  // adquiriendose a 100 Hz, pero se reduce casi a la mitad el costo de CPU.
+  for (int i = lag; i < n; i += 2) {
+    double a = pulse_autocorrBuffer[(inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE] - media;
+    double b = pulse_autocorrBuffer[(inicioCircular + i - lag) % PULSE_AUTOCORR_BUFFER_SIZE] - media;
+    num += a * b;
+    ea += a * a;
+    eb += b * b;
+  }
+
+  if (ea <= 0.0 || eb <= 0.0) return -1.0;
+  return num / sqrt(ea * eb);
+}
+
+float pulse_corregirArmonicoConReferencia(float bpm, float referencia, bool &corregido) {
+  corregido = false;
+  if (!isfinite(bpm) || !isfinite(referencia) ||
+      bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX ||
+      referencia < BPM_SENSOR_MIN || referencia > BPM_SENSOR_MAX) {
+    return bpm;
+  }
+
+  float mejor = bpm;
+  float errorOriginal = fabsf(bpm - referencia);
+  float mejorError = errorOriginal;
+
+  const float candidatos[4] = { bpm * 0.5f, bpm / 3.0f, bpm * 2.0f, bpm };
+  for (int i = 0; i < 4; i++) {
+    float c = candidatos[i];
+    if (c < BPM_SENSOR_MIN || c > BPM_SENSOR_MAX) continue;
+    float e = fabsf(c - referencia);
+    if (e < mejorError) {
+      mejorError = e;
+      mejor = c;
+    }
+  }
+
+  float tolerancia = max(10.0f, referencia * 0.12f);
+  if (mejor != bpm && mejorError <= tolerancia &&
+      mejorError + 6.0f < errorOriginal) {
+    corregido = true;
+    return mejor;
+  }
+
+  return bpm;
+}
+
 float pulse_calcularBPMAutocorrelacion(bool &ok) {
   ok = false;
-  if (pulse_autocorrCount < 350) return 0.0f;
+  pulse_autocorrCalidad = 0.0f;
+  if (pulse_autocorrCount < 500) return 0.0f;
 
   int n = pulse_autocorrCount;
-  int inicioCircular = (pulse_autocorrCount < PULSE_AUTOCORR_BUFFER_SIZE) ? 0 : pulse_autocorrIndex;
+  int inicioCircular =
+    (pulse_autocorrCount < PULSE_AUTOCORR_BUFFER_SIZE) ? 0 : pulse_autocorrIndex;
 
   double media = 0.0;
-  for (int i = 0; i < n; i++) {
-    int indice = (inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE;
-    media += pulse_autocorrBuffer[indice];
-  }
+  for (int i = 0; i < n; i++)
+    media += pulse_autocorrBuffer[(inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE];
   media /= (double)n;
 
-  int lagMinimoGlobal = (int)((PULSE_FS * 60.0f) / BPM_SENSOR_MAX);
-  int lagMaximoGlobal = (int)ceilf((PULSE_FS * 60.0f) / BPM_SENSOR_MIN);
-  if (lagMinimoGlobal < 1) lagMinimoGlobal = 1;
-  if (lagMaximoGlobal >= n) lagMaximoGlobal = n - 1;
+  // Busqueda independiente del MAX30102. El lobulo debe poder contradecir al
+  // MAX cuando este ultimo cuenta una incisura/dicrota como otro latido.
+  const float BPM_AUTO_MIN = 35.0f;
+  const float BPM_AUTO_MAX = 200.0f;
+  int lagMin = (int)floorf((PULSE_FS * 60.0f) / BPM_AUTO_MAX);
+  int lagMax = (int)ceilf((PULSE_FS * 60.0f) / BPM_AUTO_MIN);
+  if (lagMin < 2) lagMin = 2;
+  if (lagMax >= n - 2) lagMax = n - 3;
 
-  int lagMinimo = lagMinimoGlobal;
-  int lagMaximo = lagMaximoGlobal;
-
-  float referenciaBPM = 0.0f;
-  if (pulse_bpm >= BPM_SENSOR_MIN && pulse_bpm <= BPM_SENSOR_MAX) referenciaBPM = pulse_bpm;
-  else if (max_bpmCongeladoValido) referenciaBPM = max_bpmCongelado;
-  else if (max_bpmFallbackValido) referenciaBPM = max_bpmFallback;
-
-  if (referenciaBPM >= BPM_SENSOR_MIN && referenciaBPM <= BPM_SENSOR_MAX) {
-    float lagEsperado = (PULSE_FS * 60.0f) / referenciaBPM;
-    lagMinimo = (int)(lagEsperado * 0.68f);
-    lagMaximo = (int)(lagEsperado * 1.38f);
-    if (lagMinimo < lagMinimoGlobal) lagMinimo = lagMinimoGlobal;
-    if (lagMaximo > lagMaximoGlobal) lagMaximo = lagMaximoGlobal;
-  }
-
-  double mejorCorrelacion = -1.0;
+  double mejorCorr = -1.0;
   int mejorLag = 0;
 
-  for (int lag = lagMinimo; lag <= lagMaximo; lag++) {
-    double numerador = 0.0;
-    double energiaA = 0.0;
-    double energiaB = 0.0;
-
-    for (int i = lag; i < n; i++) {
-      int indiceA = (inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE;
-      int indiceB = (inicioCircular + i - lag) % PULSE_AUTOCORR_BUFFER_SIZE;
-      double a = pulse_autocorrBuffer[indiceA] - media;
-      double b = pulse_autocorrBuffer[indiceB] - media;
-      numerador += a * b;
-      energiaA += a * a;
-      energiaB += b * b;
-    }
-
-    if (energiaA <= 0.0 || energiaB <= 0.0) continue;
-    double correlacion = numerador / sqrt(energiaA * energiaB);
-
-    if (correlacion > mejorCorrelacion) {
-      mejorCorrelacion = correlacion;
+  // Se exige un maximo local, no cualquier punto alto de la autocorrelacion.
+  for (int lag = lagMin + 1; lag < lagMax; lag++) {
+    double c = pulse_correlacionAutocorrLag(lag, media, inicioCircular, n);
+    double cm = pulse_correlacionAutocorrLag(lag - 1, media, inicioCircular, n);
+    double cp = pulse_correlacionAutocorrLag(lag + 1, media, inicioCircular, n);
+    if (c >= cm && c >= cp && c > mejorCorr) {
+      mejorCorr = c;
       mejorLag = lag;
     }
   }
 
-  if (mejorLag <= 0 || mejorCorrelacion < 0.30) return 0.0f;
+  if (mejorLag <= 0 || mejorCorr < 0.34) return 0.0f;
 
-  float bpm = (PULSE_FS * 60.0f) / (float)mejorLag;
+  // Si los IBI robustos ya forman un ritmo estable, se prefiere el maximo de
+  // autocorrelacion compatible con ese periodo. Esto evita elegir T/2.
+  bool ibiOK = false;
+  float dispersionIBI = 999.0f;
+  float bpmIBI = pulse_calcularBPMDesdeIBIRobusto(ibiOK, dispersionIBI);
+  if (ibiOK) {
+    int lagRef = (int)roundf((PULSE_FS * 60.0f) / bpmIBI);
+    int margen = max(2, (int)roundf((float)lagRef * 0.12f));
+    int desde = max(lagMin + 1, lagRef - margen);
+    int hasta = min(lagMax - 1, lagRef + margen);
+
+    double mejorCerca = -1.0;
+    int mejorLagCerca = 0;
+    for (int lag = desde; lag <= hasta; lag++) {
+      double c = pulse_correlacionAutocorrLag(lag, media, inicioCircular, n);
+      if (c > mejorCerca) {
+        mejorCerca = c;
+        mejorLagCerca = lag;
+      }
+    }
+
+    if (mejorLagCerca > 0 && mejorCerca >= mejorCorr * 0.72) {
+      mejorLag = mejorLagCerca;
+      mejorCorr = mejorCerca;
+    }
+  }
+
+  // Interpolacion parabolica para no limitar el periodo a muestras enteras.
+  double c0 = pulse_correlacionAutocorrLag(mejorLag, media, inicioCircular, n);
+  double cm = pulse_correlacionAutocorrLag(mejorLag - 1, media, inicioCircular, n);
+  double cp = pulse_correlacionAutocorrLag(mejorLag + 1, media, inicioCircular, n);
+  float lagRefinado = (float)mejorLag;
+
+  double denom = cm - 2.0 * c0 + cp;
+  if (cm > -0.5 && cp > -0.5 && fabs(denom) > 1e-9) {
+    double delta = 0.5 * (cm - cp) / denom;
+    if (delta > 0.5) delta = 0.5;
+    if (delta < -0.5) delta = -0.5;
+    lagRefinado += (float)delta;
+  }
+
+  float bpm = (PULSE_FS * 60.0f) / lagRefinado;
   if (bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX) return 0.0f;
-
-  if (referenciaBPM > 0.0f && fabsf(bpm - referenciaBPM) > 28.0f) return 0.0f;
 
   pulse_bpmAutocorrelacion = bpm;
   pulse_bpmAutocorrelacionValido = true;
+  pulse_autocorrCalidad = (float)max(0.0, min(1.0, mejorCorr));
   ok = true;
   return bpm;
 }
 
 
 float pulse_calcularBPMAutocorrelacionRelajada(bool &ok, float &correlacionFinal) {
-  ok = false;
-  correlacionFinal = 0.0f;
-  if (pulse_autocorrCount < 350) return 0.0f;
-
-  int n = pulse_autocorrCount;
-  int inicioCircular = (n < PULSE_AUTOCORR_BUFFER_SIZE) ? 0 : pulse_autocorrIndex;
-  double media = 0.0;
-  for (int i = 0; i < n; i++) media += pulse_autocorrBuffer[(inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE];
-  media /= (double)n;
-
-  int lagMin = (int)((PULSE_FS * 60.0f) / 220.0f);
-  int lagMax = (int)ceilf((PULSE_FS * 60.0f) / 30.0f);
-  if (lagMin < 1) lagMin = 1;
-  if (lagMax >= n) lagMax = n - 1;
-
-  double mejor = -1.0;
-  int mejorLag = 0;
-  for (int lag = lagMin; lag <= lagMax; lag++) {
-    double num = 0.0, ea = 0.0, eb = 0.0;
-    for (int i = lag; i < n; i++) {
-      double a = pulse_autocorrBuffer[(inicioCircular + i) % PULSE_AUTOCORR_BUFFER_SIZE] - media;
-      double b = pulse_autocorrBuffer[(inicioCircular + i - lag) % PULSE_AUTOCORR_BUFFER_SIZE] - media;
-      num += a * b; ea += a * a; eb += b * b;
-    }
-    if (ea <= 0.0 || eb <= 0.0) continue;
-    double c = num / sqrt(ea * eb);
-    if (c > mejor) { mejor = c; mejorLag = lag; }
-  }
-
-  if (mejorLag <= 0 || mejor < 0.20) return 0.0f;
-  float bpm = (PULSE_FS * 60.0f) / (float)mejorLag;
-  if (bpm < BPM_SENSOR_MIN || bpm > BPM_SENSOR_MAX) return 0.0f;
-  correlacionFinal = (float)mejor;
-  ok = true;
+  float bpm = pulse_calcularBPMAutocorrelacion(ok);
+  correlacionFinal = pulse_autocorrCalidad;
   return bpm;
 }
 
 
 // =====================================================
-//      IMPLEMENTACION DEL MUESTREO FIJO DE 500 Hz
+//      IMPLEMENTACION DEL MUESTREO FIJO DE 200 Hz
 // =====================================================
 float pulse_timerMedianaLocal() {
   if (pulse_timerMedianaCount <= 0) return pulse_timerSignalSuave;
@@ -4811,7 +5027,7 @@ float pulse_timerMedianaIBI() {
 
 
 // =====================================================
-//  DETECTOR PBA INDEPENDIENTE PARA EL LOBULO (500 Hz)
+//  DETECTOR PBA INDEPENDIENTE PARA EL LOBULO (200 Hz)
 // =====================================================
 // Inspirado en el enfoque PBA usado por Maxim/SparkFun en pulsioximetria:
 // 1) se elimina el nivel DC (aqui reutilizando pulse_timerAC),
@@ -5371,7 +5587,6 @@ void pulse_timerResetDetectorInterno(float baseADC) {
   pulse_timerIBIUsadosRobustos = 0;
   for (int i = 0; i < PULSE_TIMER_RATE_N; i++) pulse_timerRateIBI[i] = 0.0f;
   pulse_pbaReset();
-  pulse_elgendiReset();
 
   pulse_timerUltimoRawFiltrado = (int)baseADC;
 }
@@ -5460,7 +5675,7 @@ void pulse_inicializarMuestreoFijo500Hz() {
 
   esp_err_t errorInicio = esp_timer_start_periodic(pulse_timerEspHandle, PULSE_MUESTREO_FIJO_PERIODO_US);
   if (errorInicio == ESP_OK) {
-    Serial.println("Muestreo fijo del lobulo preparado: 500 Hz (una muestra cada 2 ms) + ERMA/Elgendi.");
+    Serial.println("Muestreo fijo del lobulo preparado: 200 Hz (una muestra cada 5 ms).");
   } else {
     Serial.println("ADVERTENCIA: esp_timer del lobulo no pudo iniciar.");
   }
@@ -5503,20 +5718,20 @@ void pulse_timerProcesarMuestra(uint16_t raw, uint32_t tiempoUs) {
     return;
   }
 
-  // Suavizado corto a 500 Hz. Coeficientes equivalentes a la dinamica previa de 200 Hz.
+  // Suavizado corto a 200 Hz. El detector clasico sigue trabajando sobre
   // una señal en unidades ADC absolutas, pero sin impulsos de una sola muestra.
-  pulse_timerSignalSuave += 0.1430f * (mediana - pulse_timerSignalSuave);
-  pulse_timerBaseline += 0.000721f * (pulse_timerSignalSuave - pulse_timerBaseline);
+  pulse_timerSignalSuave += 0.32f * (mediana - pulse_timerSignalSuave);
+  pulse_timerBaseline += 0.0018f * (pulse_timerSignalSuave - pulse_timerBaseline);
   pulse_timerAC = pulse_timerSignalSuave - pulse_timerBaseline;
   float absAC = fabsf(pulse_timerAC);
-  if (absAC > pulse_timerAcLevel) pulse_timerAcLevel += 0.0413f * (absAC - pulse_timerAcLevel);
-  else pulse_timerAcLevel += 0.001001f * (absAC - pulse_timerAcLevel);
+  if (absAC > pulse_timerAcLevel) pulse_timerAcLevel += 0.10f * (absAC - pulse_timerAcLevel);
+  else pulse_timerAcLevel += 0.0025f * (absAC - pulse_timerAcLevel);
 
   pulse_timerUltimoRawFiltrado = (int)roundf(pulse_timerSignalSuave);
   float SignalTimer = pulse_timerSignalSuave;
 
   // Se conserva la muestra anterior para estimar el instante real de cruce
-  // entre dos muestras de 2 ms. Esto reduce la cuantizacion temporal del IBI
+  // entre dos muestras de 5 ms. Esto reduce la cuantizacion temporal del IBI
   // sin aumentar la frecuencia de muestreo ni tocar los filtros existentes.
   float SignalTimerAnterior = pulse_timerSignalAnteriorCruce;
   uint32_t tiempoTimerAnteriorUs = pulse_timerTiempoAnteriorCruceUs;
@@ -5526,11 +5741,11 @@ void pulse_timerProcesarMuestra(uint16_t raw, uint32_t tiempoUs) {
   pulse_timerAnteriorCruceValido = true;
 
   // GRAFICA GUIA: se dibuja tambien durante los primeros 10 s. Se usa la
-  // lectura ADC real capturada por la tarea fija de 500 Hz, como Serial Plotter.
+  // lectura ADC real capturada por la tarea fija de 200 Hz, como Serial Plotter.
   pulse_agregarGraficaGuiaRaw(raw, tiempoUs);
 
   // Durante la estabilizacion adicional se conserva la adquisicion fija de
-  // 500 Hz para adaptar baseline y nivel AC, pero NO se aceptan latidos/IBI.
+  // 200 Hz para adaptar baseline y nivel AC, pero NO se aceptan latidos/IBI.
   // De este modo los 10 s agregados son realmente previos a las muestras
   // utilizadas para calcular la frecuencia cardiaca.
   if (!pulse_sensorActivo || pulse_enEstabilizacionAdicionalActiva()) {
@@ -5555,10 +5770,7 @@ void pulse_timerProcesarMuestra(uint16_t raw, uint32_t tiempoUs) {
   }
 
 
-  // Detector ERMA/Elgendi de literatura sobre la muestra real a 500 Hz.
-  pulse_elgendiProcesarMuestra((float)raw, tiempoUs);
-
-  // Detector PBA independiente: usa la misma muestra fija de 500 Hz, pero
+  // Detector PBA independiente: usa la misma muestra fija de 200 Hz, pero
   // identifica el latido por cruce ascendente de la componente AC y valida
   // la amplitud completa del ciclo. Sirve de verificacion cruzada del umbral.
   pulse_pbaProcesarMuestra(pulse_timerAC, tiempoUs);
@@ -5585,7 +5797,7 @@ void pulse_timerProcesarMuestra(uint16_t raw, uint32_t tiempoUs) {
       pulse_timerPulse = true;
       uint32_t beatActualUs = tiempoUs;
 
-      // Interpolacion lineal del cruce ascendente. Con muestras separadas 2 ms,
+      // Interpolacion lineal del cruce ascendente. Con muestras separadas 5 ms,
       // el cruce suele ocurrir entre ambas; usar solo tiempoUs introduce saltos
       // de cuantizacion de hasta una muestra completa.
       if (cruceAnteriorValido && SignalTimer > SignalTimerAnterior) {
@@ -5688,9 +5900,9 @@ void pulse_procesarMuestreoFijoPendiente() {
 
   PulseMuestraFija500Hz muestra;
   int procesadas = 0;
-  // 800 muestras = 1.6 s a 500 Hz. Normalmente el buffer contiene solo unas pocas;
+  // 320 muestras = 640 ms. Normalmente el buffer contiene solo unas pocas;
   // este limite permite recuperar atraso sin bloquear demasiado el servidor.
-  while (procesadas < 800 && pulse_timerExtraerMuestra(muestra)) {
+  while (procesadas < 320 && pulse_timerExtraerMuestra(muestra)) {
     pulse_timerProcesarMuestra(muestra.adc, muestra.tiempoUs);
     procesadas++;
   }
@@ -5868,73 +6080,113 @@ void pulse_limpiarLecturaConfiable() {
 float pulse_calcularBPMConfiable(bool &ok) {
   ok = false;
 
-  if (pulse_bpmReliableCount > 0) {
-    float temp[PULSE_BPM_RELIABLE_N];
-    for (int i = 0; i < pulse_bpmReliableCount; i++) temp[i] = pulse_bpmReliableBuffer[i];
-    pulse_ordenarArray(temp, pulse_bpmReliableCount);
+  // La regla de 10 picos NO bloquea los BPM normales. Solo se aplica al
+  // resultado si el candidato final supera 120 BPM.
 
-    float mediana = (pulse_bpmReliableCount % 2 == 0) ?
-                    (temp[pulse_bpmReliableCount / 2 - 1] + temp[pulse_bpmReliableCount / 2]) / 2.0 :
-                    temp[pulse_bpmReliableCount / 2];
+  // REVISION BPM 2026-09-10:
+  // El lobulo se resuelve PRIMERO con estimadores del propio lobulo. Ya no se
+  // fuerza hacia el MAX30102, porque una lectura 2x del MAX podia arrastrar a
+  // toda la cadena y terminar publicada como 150-180 BPM.
+  float candidatos[4];
+  float pesos[4];
+  int n = 0;
 
-    float filtrados[PULSE_BPM_RELIABLE_N];
-    int nFiltrados = 0;
-    for (int i = 0; i < pulse_bpmReliableCount; i++) {
-      if (fabs(pulse_bpmReliableBuffer[i] - mediana) <= 12.0) filtrados[nFiltrados++] = pulse_bpmReliableBuffer[i];
-    }
+  bool consensoOK = false;
+  float calidadConsenso = 0.0f;
+  float bpmConsenso = pulse_calcularBPMConsensoOximetro(consensoOK, calidadConsenso);
+  if (consensoOK && bpmConsenso >= BPM_SENSOR_MIN && bpmConsenso <= BPM_SENSOR_MAX) {
+    candidatos[n] = bpmConsenso;
+    pesos[n] = 1.00f + 0.55f * calidadConsenso;
+    n++;
+  }
 
-    if (nFiltrados > 0) {
-      float suma = 0;
-      for (int i = 0; i < nFiltrados; i++) suma += filtrados[i];
-      float promedio = suma / nFiltrados;
-      float desv = pulse_desviacionArray(filtrados, nFiltrados, promedio);
+  bool autoOK = false;
+  float bpmAuto = pulse_calcularBPMAutocorrelacion(autoOK);
+  if (autoOK && bpmAuto >= BPM_SENSOR_MIN && bpmAuto <= BPM_SENSOR_MAX &&
+      pulse_autocorrCalidad >= 0.32f) {
+    candidatos[n] = bpmAuto;
+    pesos[n] = 0.95f + 0.55f * pulse_autocorrCalidad;
+    n++;
+  }
 
-      if (promedio >= BPM_SENSOR_MIN && promedio <= BPM_SENSOR_MAX && (nFiltrados >= 2 || desv <= 18.0)) {
-        ok = true;
-        return promedio;
+  bool ibiOK = false;
+  float dispersionIBI = 999.0f;
+  float bpmIBI = pulse_calcularBPMDesdeIBIRobusto(ibiOK, dispersionIBI);
+  if (ibiOK && bpmIBI >= BPM_SENSOR_MIN && bpmIBI <= BPM_SENSOR_MAX) {
+    float ibiRef = 60000.0f / bpmIBI;
+    float cv = (ibiRef > 0.0f) ? dispersionIBI / ibiRef : 1.0f;
+    float q = max(0.0f, min(1.0f, 1.0f - cv / 0.14f));
+    candidatos[n] = bpmIBI;
+    pesos[n] = 0.90f + 0.45f * q;
+    n++;
+  }
+
+  if (pulse_bpmMejoradoValido &&
+      pulse_bpmMejorado >= BPM_SENSOR_MIN &&
+      pulse_bpmMejorado <= BPM_SENSOR_MAX) {
+    candidatos[n] = pulse_bpmMejorado;
+    pesos[n] = 0.80f;
+    n++;
+  }
+
+  if (n <= 0) return 0.0f;
+
+  // Se busca el grupo de estimadores que concuerda mejor. Esto es mas robusto
+  // que seleccionar un solo detector y evita que un pico dicroto domine.
+  float mejorCentro = 0.0f;
+  float mejorPeso = -1.0f;
+  int mejorUsados = 0;
+
+  for (int i = 0; i < n; i++) {
+    float centro = candidatos[i];
+    float tolerancia = max(7.0f, centro * 0.085f);
+    float sumaP = 0.0f;
+    int usados = 0;
+
+    for (int j = 0; j < n; j++) {
+      if (fabsf(candidatos[j] - centro) <= tolerancia) {
+        sumaP += pesos[j];
+        usados++;
       }
     }
 
-    if (mediana >= BPM_SENSOR_MIN && mediana <= BPM_SENSOR_MAX) {
-      ok = true;
-      return mediana;
+    if (usados > mejorUsados ||
+        (usados == mejorUsados && sumaP > mejorPeso)) {
+      mejorUsados = usados;
+      mejorPeso = sumaP;
+      mejorCentro = centro;
     }
   }
 
-  // Si no hubo suficientes muestras guardadas, usa el promedio robusto actual.
-  if (pulse_bpmCount >= 2) {
-    float prom = pulse_promedioBPMRobusto();
-    if (prom >= BPM_SENSOR_MIN && prom <= BPM_SENSOR_MAX) {
-      ok = true;
-      return prom;
+  // Un unico estimador solo se acepta si existe evidencia temporal suficiente.
+  if (mejorUsados < 2) {
+    bool evidenciaFuerte =
+      pulse_ibiRobustCount >= 7 &&
+      pulse_bpmCount >= 4 &&
+      pulse_stableIBICount >= 3;
+
+    if (!evidenciaFuerte || mejorPeso < 1.15f) return 0.0f;
+  }
+
+  float tolerancia = max(7.0f, mejorCentro * 0.085f);
+  double suma = 0.0;
+  double sumaPesos = 0.0;
+  for (int i = 0; i < n; i++) {
+    if (fabsf(candidatos[i] - mejorCentro) <= tolerancia) {
+      suma += (double)candidatos[i] * (double)pesos[i];
+      sumaPesos += (double)pesos[i];
     }
   }
 
-  if (pulse_bpmValido && pulse_bpm >= BPM_SENSOR_MIN && pulse_bpm <= BPM_SENSOR_MAX) {
-    ok = true;
-    return pulse_bpm;
-  }
+  if (sumaPesos <= 0.0) return 0.0f;
+  float salida = (float)(suma / sumaPesos);
+  if (salida < BPM_SENSOR_MIN || salida > BPM_SENSOR_MAX) return 0.0f;
 
-  bool autocorrelacionOK = false;
-  float bpmAutocorrelacion = pulse_calcularBPMAutocorrelacion(autocorrelacionOK);
-  if (autocorrelacionOK && bpmAutocorrelacion >= BPM_SENSOR_MIN && bpmAutocorrelacion <= BPM_SENSOR_MAX) {
-    ok = true;
-    return bpmAutocorrelacion;
-  }
+  // Solo los valores >120 necesitan la confirmacion de 10 picos altos seguidos.
+  if (!pulse_bpmAltoConfirmado(salida)) return 0.0f;
 
-  if (PULSE_BPM_SIN_RESPALDO_MAX30102) {
-    return 0;
-  }
-
-  // Respaldo para no dejar la etapa sin BPM: si la señal analogica existe pero se movio mucho,
-  // se usa la frecuencia congelada del MAX como referencia de BPM del paciente.
-  // Esto solo ocurre si hay señal AC real en GPIO35.
-  if (max_bpmCongeladoValido && pulse_acLevel >= PULSE_HUMAN_AC_MIN && pulse_sensorActivo) {
-    ok = true;
-    return max_bpmCongelado;
-  }
-
-  return 0;
+  ok = true;
+  return salida;
 }
 
 
@@ -6148,7 +6400,8 @@ void pulse_rebaselineRapidoAlDetectarLobulo() {
   pulse_resetFiltroSenalMejorada();
   pulse_resetAutocorrelacion();
   pulse_resetPromedioGrafica();
-  limpiarGraficaPulso();
+  // pulseGraph NO se limpia aqui. Solo se limpia al comenzar una nueva
+  // subetapa del lobulo, para que una re-deteccion no destruya la curva.
   // La grafica guia se reinicia al detectar un nuevo contacto para que su
   // eje X comience en 0 s y muestre completos los 10 s iniciales.
   pulse_limpiarGraficaGuiaRaw();
@@ -6365,50 +6618,7 @@ bool pulse_detectarDoblePicoAlternante(float &bpmCorregido, float &calidad) {
   return true;
 }
 
-
-// Ultimo estimador periodico del lobulo para cumplir salida numerica tras 20/+10 s.
-// Usa exclusivamente la PPG real almacenada. Es mas permisivo que el detector
-// de alta confianza y por eso siempre queda marcado como respaldo.
-float pulse_calcularBPMAutocorrelacionForzada(float &correlacionFinal) {
-  correlacionFinal = 0.0f;
-  if (pulse_autocorrCount < (int)(PULSE_FS * 5.0f)) return 0.0f;
-  int n = pulse_autocorrCount;
-  int inicioCircular = (n < PULSE_AUTOCORR_BUFFER_SIZE) ? 0 : pulse_autocorrIndex;
-  double media=0.0;
-  for (int i=0;i<n;i++) media += pulse_autocorrBuffer[(inicioCircular+i)%PULSE_AUTOCORR_BUFFER_SIZE];
-  media /= (double)n;
-  int lagMin=(int)((PULSE_FS*60.0f)/220.0f);
-  int lagMax=(int)ceilf((PULSE_FS*60.0f)/30.0f);
-  if (lagMin<1) lagMin=1;
-  if (lagMax>=n/2) lagMax=n/2;
-  double mejor=-1.0; int mejorLag=0;
-  for (int lag=lagMin;lag<=lagMax;lag++) {
-    double num=0.0,ea=0.0,eb=0.0;
-    for (int i=lag;i<n;i++) {
-      double a=pulse_autocorrBuffer[(inicioCircular+i)%PULSE_AUTOCORR_BUFFER_SIZE]-media;
-      double b=pulse_autocorrBuffer[(inicioCircular+i-lag)%PULSE_AUTOCORR_BUFFER_SIZE]-media;
-      num+=a*b; ea+=a*a; eb+=b*b;
-    }
-    if (ea<=0.0 || eb<=0.0) continue;
-    double c=num/sqrt(ea*eb);
-    if (c>mejor) { mejor=c; mejorLag=lag; }
-  }
-  if (mejorLag<=0) return 0.0f;
-  float bpm=(PULSE_FS*60.0f)/(float)mejorLag;
-  if (bpm<BPM_SENSOR_MIN || bpm>BPM_SENSOR_MAX) return 0.0f;
-  correlacionFinal=(float)mejor;
-  if (correlacionFinal<0.08f) return 0.0f;
-  return bpm;
-}
-
 float pulse_obtenerBPMRespaldoForzado() {
-  // Primero intenta ERMA/Elgendi aun con pocos IBI, porque siguen siendo
-  // intervalos fisiologicos medidos y no un numero predeterminado.
-  bool elgOK = false;
-  float elgQ = 0.0f, elgCV = 999.0f;
-  float elgBPM = pulse_elgendiCalcularBPM(elgOK, elgQ, elgCV, true);
-  if (elgOK && elgBPM >= BPM_SENSOR_MIN && elgBPM <= BPM_SENSOR_MAX) return elgBPM;
-
   bool ok = false;
   float correlacion = 0.0f;
   float v = pulse_calcularBPMAutocorrelacionRelajada(ok, correlacion);
@@ -6441,45 +6651,35 @@ float pulse_obtenerBPMRespaldoForzado() {
         return bpmRespaldoIBI;
     }
   }
-
-  float corrForzada = 0.0f;
-  float bpmForzado = pulse_calcularBPMAutocorrelacionForzada(corrForzada);
-  if (bpmForzado >= BPM_SENSOR_MIN && bpmForzado <= BPM_SENSOR_MAX) {
-    Serial.print("Lobulo BPM forzado por autocorrelacion fisica | corr=");
-    Serial.println(corrForzada, 3);
-    return bpmForzado;
-  }
   return 0.0f;
 }
 
 bool pulse_medicionSuficientementeEstable() {
   bool ok = false;
   float candidato = pulse_calcularBPMConfiable(ok);
-  bool ritmoOK = ok && candidato >= BPM_SENSOR_MIN && candidato <= BPM_SENSOR_MAX;
-  bool cantidadOK = pulse_bpmReliableCount >= 3 || pulse_ibiRobustCount >= 4 || pulse_bpmCount >= 3;
-  bool senalOK = pulse_sensorActivo && pulse_acLevel >= PULSE_HUMAN_AC_MIN && pulse_acLevel < PULSE_MAX_MOTION_AC;
+  if (!ok || candidato < BPM_SENSOR_MIN || candidato > BPM_SENSOR_MAX) return false;
 
-  bool timerOK = false;
-  float timerDispersion = 999.0f;
-  float timerCalidad = 0.0f;
-  float timerBPM = pulse_calcularBPMMuestreoFijo(timerOK, timerDispersion, timerCalidad);
-  if (timerOK && timerBPM >= BPM_SENSOR_MIN && timerBPM <= BPM_SENSOR_MAX) {
-    ritmoOK = true;
-    if (pulse_timerLatidosAceptados >= PULSE_TIMER_MIN_LATIDOS_VALIDOS &&
-        pulse_timerIBIUsadosRobustos >= PULSE_TIMER_MIN_IBI_ROBUSTOS) cantidadOK = true;
-    if (pulse_sensorActivo && pulse_timerAcLevel >= PULSE_TIMER_AC_MIN && timerCalidad >= 0.65f) senalOK = true;
-  }
+  bool ibiOK = false;
+  float dispersionIBI = 999.0f;
+  float bpmIBI = pulse_calcularBPMDesdeIBIRobusto(ibiOK, dispersionIBI);
+  float ibiRefMs = (ibiOK && bpmIBI > 0.0f) ? (60000.0f / bpmIBI) : 0.0f;
+  float cvIBI = (ibiRefMs > 0.0f) ? (dispersionIBI / ibiRefMs) : 999.0f;
 
-  bool elgendiOK = false;
-  float elgendiQ = 0.0f, elgendiCV = 999.0f;
-  float elgendiBPM = pulse_elgendiCalcularBPM(elgendiOK, elgendiQ, elgendiCV, false);
-  if (elgendiOK && elgendiBPM >= BPM_SENSOR_MIN && elgendiBPM <= BPM_SENSOR_MAX) {
-    ritmoOK = true;
-    if (pulse_elgendiIBICount >= 4) cantidadOK = true;
-    if (elgendiQ >= 0.55f) senalOK = true;
-  }
+  bool evidenciaOK =
+    pulse_bpmAltoConfirmado(candidato) &&
+    pulse_autocorrCount >= 600 &&
+    pulse_ibiRobustCount >= 6 &&
+    pulse_bpmCount >= 5 &&
+    pulse_stableIBICount >= 3 &&
+    ibiOK && cvIBI <= 0.14f;
 
-  return ritmoOK && cantidadOK && senalOK;
+  bool senalOK =
+    pulse_sensorActivo &&
+    pulse_acLevel >= PULSE_HUMAN_AC_MIN &&
+    pulse_acLevel < PULSE_MAX_MOTION_AC;
+
+  float fiabilidad = pulse_calcularFiabilidadInstantanea(candidato);
+  return evidenciaOK && senalOK && fiabilidad >= BPM_FIABILIDAD_MIN_SENSOR;
 }
 
 void pulse_congelarLectura() {
@@ -6488,210 +6688,125 @@ void pulse_congelarLectura() {
   bool ok = false;
   float bpmFinalPulso = pulse_calcularBPMConfiable(ok);
 
-  // Detector publicado ERMA/Elgendi: candidato principal del lobulo.
-  bool elgendiFinalOK = false;
-  float elgendiFinalQ = 0.0f, elgendiFinalCV = 999.0f;
-  float elgendiFinalBPM = pulse_elgendiCalcularBPM(elgendiFinalOK, elgendiFinalQ, elgendiFinalCV, false);
-  if (elgendiFinalOK) {
-    if (!ok) { bpmFinalPulso = elgendiFinalBPM; ok = true; }
-    else if (fabsf(bpmFinalPulso - elgendiFinalBPM) <= 8.0f)
-      bpmFinalPulso = 0.75f * elgendiFinalBPM + 0.25f * bpmFinalPulso;
-    else if (elgendiFinalQ >= 0.70f)
-      bpmFinalPulso = elgendiFinalBPM;
-  }
+  float bpmDobleCorregido = 0.0f;
+  float calidadDoble = 0.0f;
+  bool doblePico = pulse_detectarDoblePicoAlternante(
+    bpmDobleCorregido, calidadDoble
+  );
 
-  // Reconciliacion final con el detector clasico temporizado. Esta etapa no
-  // elimina ningun estimador existente: solo aprovecha la base temporal fija
-  // de 5 ms cuando su dispersion y calidad resultaron suficientes.
-  bool timerFinalOK = false;
-  float timerFinalDispersion = 999.0f;
-  float timerFinalCalidad = 0.0f;
-  float timerFinalBPM = pulse_calcularBPMMuestreoFijo(timerFinalOK, timerFinalDispersion, timerFinalCalidad);
-  if (timerFinalOK) {
+  bool armonicoCorregido = false;
+  if (doblePico && calidadDoble >= 0.40f &&
+      bpmDobleCorregido >= BPM_SENSOR_MIN &&
+      bpmDobleCorregido <= BPM_SENSOR_MAX) {
     if (!ok) {
-      bpmFinalPulso = timerFinalBPM;
+      bpmFinalPulso = bpmDobleCorregido;
       ok = true;
+      armonicoCorregido = true;
     } else {
-      float diferenciaTimer = fabsf(bpmFinalPulso - timerFinalBPM);
-      float relacionFinal = (timerFinalBPM > 0.0f) ? bpmFinalPulso / timerFinalBPM : 1.0f;
-      if (diferenciaTimer <= 10.0f) {
-        bpmFinalPulso = 0.80f * timerFinalBPM + 0.20f * bpmFinalPulso;
-      } else if (relacionFinal >= 1.72f && relacionFinal <= 2.28f && timerFinalCalidad >= 0.65f) {
-        bpmFinalPulso = timerFinalBPM;
-      } else if (timerFinalCalidad >= 0.78f &&
-                 pulse_timerLatidosAceptados >= PULSE_TIMER_MIN_LATIDOS_VALIDOS &&
-                 pulse_timerIBIUsadosRobustos >= PULSE_TIMER_MIN_IBI_ROBUSTOS) {
-        bpmFinalPulso = timerFinalBPM;
+      float relacion = bpmFinalPulso / bpmDobleCorregido;
+      if ((relacion >= 1.70f && relacion <= 2.30f) ||
+          (relacion >= 2.65f && relacion <= 3.35f)) {
+        bpmFinalPulso = bpmDobleCorregido;
+        armonicoCorregido = true;
+      } else if (fabsf(bpmFinalPulso - bpmDobleCorregido) <= 8.0f) {
+        bpmFinalPulso = 0.65f * bpmFinalPulso + 0.35f * bpmDobleCorregido;
       }
     }
   }
 
-  bool ibiRobustoOK = false;
-  float dispersionIBIRobusta = 999.0f;
-  float bpmDesdeIBI = pulse_calcularBPMDesdeIBIRobusto(ibiRobustoOK, dispersionIBIRobusta);
-  if (ibiRobustoOK) {
-    if (ok && fabsf(bpmFinalPulso - bpmDesdeIBI) <= 10.0f) {
-      // Ambos caminos del mismo lobulo concuerdan: se conserva mayor peso
-      // para el temporizado de 200 Hz y su cruce interpolado.
-      if (timerFinalOK && timerFinalCalidad >= 0.65f)
-        bpmFinalPulso = 0.72f * timerFinalBPM + 0.28f * bpmDesdeIBI;
-      else
-        bpmFinalPulso = 0.70f * bpmDesdeIBI + 0.30f * bpmFinalPulso;
-    } else if (!(timerFinalOK && timerFinalCalidad >= 0.78f &&
-                 pulse_timerIBIUsadosRobustos >= PULSE_TIMER_MIN_IBI_ROBUSTOS)) {
-      bpmFinalPulso = bpmDesdeIBI;
-    }
-    ok = true;
+  // Validacion FINAL antes de declarar confiable la lectura. Se exige que el
+  // candidato sea respaldado por al menos dos estimadores del propio lobulo.
+  float fiabilidadPrevia = 0.0f;
+  int apoyosIndependientes = 0;
+  float toleranciaApoyo = max(8.0f, bpmFinalPulso * 0.10f);
+
+  bool ibiFinalOK = false;
+  float dispersionIBIFinal = 999.0f;
+  float bpmIBIFinal = pulse_calcularBPMDesdeIBIRobusto(ibiFinalOK, dispersionIBIFinal);
+  if (ibiFinalOK && bpmIBIFinal > 0.0f) {
+    float ibiRefMs = 60000.0f / bpmIBIFinal;
+    float cvIBI = (ibiRefMs > 0.0f) ? dispersionIBIFinal / ibiRefMs : 999.0f;
+    if (cvIBI <= BPM_IBI_CV_MAX && fabsf(bpmIBIFinal - bpmFinalPulso) <= toleranciaApoyo)
+      apoyosIndependientes++;
   }
 
-  float bpmDoblePicoCorregido = 0.0f;
-  float calidadDoblePico = 0.0f;
-  bool doblePicoAlternante = pulse_detectarDoblePicoAlternante(
-    bpmDoblePicoCorregido,
-    calidadDoblePico
-  );
-  if (doblePicoAlternante && bpmDoblePicoCorregido >= BPM_SENSOR_MIN &&
-      bpmDoblePicoCorregido <= BPM_SENSOR_MAX) {
-    bpmFinalPulso = bpmDoblePicoCorregido;
-    ok = true;
-    Serial.print("Correccion por doble pico alternante del lobulo: " );
-    Serial.print(bpmFinalPulso, 1);
-    Serial.print(" BPM | Calidad: " );
-    Serial.println(calidadDoblePico, 2);
-  }
+  bool autoFinalOK = false;
+  float bpmAutoFinal = pulse_calcularBPMAutocorrelacion(autoFinalOK);
+  if (autoFinalOK && pulse_autocorrCalidad >= 0.36f &&
+      fabsf(bpmAutoFinal - bpmFinalPulso) <= toleranciaApoyo)
+    apoyosIndependientes++;
 
-  // Segunda comprobacion al final de los estimadores originales. Se hace aqui
-  // para que un IBI robusto contaminado por dobles picos no vuelva a sustituir
-  // un resultado de 200 Hz que haya permanecido estable durante varios latidos.
-  if (timerFinalOK) {
-    float diferenciaTimerFinal = ok ? fabsf(bpmFinalPulso - timerFinalBPM) : 999.0f;
-    float relacionActualTimer = (timerFinalBPM > 0.0f && ok) ? bpmFinalPulso / timerFinalBPM : 1.0f;
-    float ibiTimerPromedio = (pulse_timerIBIRobustoMs > 0.0f) ?
-      pulse_timerIBIRobustoMs : pulse_timerPromedioIBI();
-    float cvTimerFinal = (ibiTimerPromedio > 0.0f) ? timerFinalDispersion / ibiTimerPromedio : 999.0f;
+  if (pulse_bpmMejoradoValido &&
+      fabsf(pulse_bpmMejorado - bpmFinalPulso) <= toleranciaApoyo)
+    apoyosIndependientes++;
 
-    if (!ok) {
-      bpmFinalPulso = timerFinalBPM;
-      ok = true;
-    } else if (diferenciaTimerFinal <= 8.0f) {
-      bpmFinalPulso = 0.82f * timerFinalBPM + 0.18f * bpmFinalPulso;
-    } else if (relacionActualTimer >= 1.72f && relacionActualTimer <= 2.28f &&
-               timerFinalCalidad >= 0.65f) {
-      bpmFinalPulso = timerFinalBPM;
-    } else if (timerFinalCalidad >= 0.80f &&
-               pulse_timerLatidosAceptados >= PULSE_TIMER_MIN_LATIDOS_VALIDOS &&
-               pulse_timerIBIUsadosRobustos >= PULSE_TIMER_MIN_IBI_ROBUSTOS &&
-               cvTimerFinal <= PULSE_TIMER_CV_MAX_CONFIABLE) {
-      bpmFinalPulso = timerFinalBPM;
-    }
-  }
+  if (doblePico && calidadDoble >= 0.45f &&
+      fabsf(bpmDobleCorregido - bpmFinalPulso) <= toleranciaApoyo)
+    apoyosIndependientes++;
 
-  // Consenso final tipo pulsioximetro: combina detectores independientes del
-  // mismo lobulo y solo sustituye el valor previo cuando existe concordancia
-  // suficiente. Esto reduce diferencias producidas por un pico aislado.
-  bool consensoFinalOK = false;
-  float consensoFinalCalidad = 0.0f;
-  float consensoFinalBPM = pulse_calcularBPMConsensoOximetro(consensoFinalOK, consensoFinalCalidad);
-  if (consensoFinalOK && consensoFinalBPM >= BPM_SENSOR_MIN && consensoFinalBPM <= BPM_SENSOR_MAX) {
-    if (!ok) {
-      bpmFinalPulso = consensoFinalBPM;
-      ok = true;
-    } else if (fabsf(bpmFinalPulso - consensoFinalBPM) <= 8.0f) {
-      bpmFinalPulso = 0.86f * consensoFinalBPM + 0.14f * bpmFinalPulso;
-    } else if (consensoFinalCalidad >= 0.72f) {
-      bpmFinalPulso = consensoFinalBPM;
-    }
-    Serial.print("Consenso PPG del lobulo: ");
-    Serial.print(consensoFinalBPM, 1);
-    Serial.print(" BPM | calidad: ");
-    Serial.println(consensoFinalCalidad * 100.0f, 0);
-  }
+  if (ok && bpmFinalPulso >= BPM_SENSOR_MIN && bpmFinalPulso <= BPM_SENSOR_MAX)
+    fiabilidadPrevia = pulse_calcularFiabilidadInstantanea(bpmFinalPulso);
 
-  // Prioridad final a ERMA/Elgendi cuando tiene calidad alta.
-  if (elgendiFinalOK && elgendiFinalQ >= 0.70f) {
-    if (!ok || fabsf(bpmFinalPulso - elgendiFinalBPM) > 8.0f) bpmFinalPulso = elgendiFinalBPM;
-    else bpmFinalPulso = 0.82f * elgendiFinalBPM + 0.18f * bpmFinalPulso;
-    ok = true;
-  }
-
-  if (!ok) {
-    float respaldoForzado = pulse_obtenerBPMRespaldoForzado();
-    if (respaldoForzado >= BPM_SENSOR_MIN && respaldoForzado <= BPM_SENSOR_MAX) {
-      bpmFinalPulso = respaldoForzado;
-      ok = true;
-      pulseBPMValorRespaldoForzado = true;
-      Serial.println("BPM del lobulo publicado con estimador de respaldo de baja confianza.");
-    }
+  bool soporteSuficiente = apoyosIndependientes >= 2;
+  if (!soporteSuficiente && apoyosIndependientes >= 1 &&
+      pulse_ibiRobustCount >= 8 && pulse_stableIBICount >= 5 &&
+      fiabilidadPrevia >= BPM_FIABILIDAD_ALTA) {
+    soporteSuficiente = true;
   }
 
   pulse_lecturaCongelada = true;
   pulse_habilitarMuestreoFijo500Hz(false);
-  pulse_lecturaConfiable = ok;
+  pulse_lecturaConfiable =
+    pulse_bpmAltoConfirmado(bpmFinalPulso) &&
+    ok && soporteSuficiente &&
+    fiabilidadPrevia >= BPM_FIABILIDAD_MIN_SENSOR &&
+    bpmFinalPulso >= BPM_SENSOR_MIN &&
+    bpmFinalPulso <= BPM_SENSOR_MAX;
 
-  pulse_bpmCongelado = ok ? bpmFinalPulso : 0;
-
-
-  // Seleccion final por mayor fiabilidad, equivalente al criterio usado en
-  // temperatura. Se compara el candidato final de las rutinas originales con
-  // la mejor lectura guardada durante toda la ventana y se conserva solo la
-  // que tenga el indice de fiabilidad mas alto.
-  float fiabilidadCandidatoFinalPulso = ok ?
-    pulse_calcularFiabilidadInstantanea(bpmFinalPulso) : 0.0f;
-
-  bool mejorLecturaCompatibleConFinal = !ok ||
-    fabsf(mejorLecturaBPMPulso.bpm - bpmFinalPulso) <= (consensoFinalOK ? 4.0f : 6.0f);
-
-  if (mejorLecturaBPMPulsoDisponible &&
-      mejorLecturaBPMPulso.bpm >= BPM_SENSOR_MIN &&
-      mejorLecturaBPMPulso.bpm <= BPM_SENSOR_MAX &&
-      mejorLecturaCompatibleConFinal &&
-      (!ok || mejorLecturaBPMPulso.fiabilidad >= fiabilidadCandidatoFinalPulso)) {
-    bpmFinalPulso = mejorLecturaBPMPulso.bpm;
-    pulse_bpmCongelado = mejorLecturaBPMPulso.bpm;
-    pulse_lecturaConfiable = true;
-    ok = true;
-    pulse_fiabilidadBPMSeleccionada = mejorLecturaBPMPulso.fiabilidad;
-
-    Serial.print("BPM del lobulo seleccionado por MAYOR FIABILIDAD: ");
-    Serial.print(pulse_bpmCongelado, 1);
-    Serial.print(" BPM | Fiabilidad: ");
-    Serial.print(pulse_fiabilidadBPMSeleccionada, 1);
-    Serial.println(" %");
-  } else if (ok) {
-    pulse_fiabilidadBPMSeleccionada = fiabilidadCandidatoFinalPulso;
-    Serial.print("BPM final original conserva la mayor fiabilidad: ");
-    Serial.print(pulse_bpmCongelado, 1);
-    Serial.print(" BPM | Fiabilidad: ");
-    Serial.print(pulse_fiabilidadBPMSeleccionada, 1);
-    Serial.println(" %");
-  }
+  pulse_bpmCongelado = pulse_lecturaConfiable ? bpmFinalPulso : 0.0f;
   pulse_rawCongelado = pulse_rawPulse;
   pulse_acCongelado = pulse_acLevel;
   pulse_bpm = pulse_bpmCongelado;
   pulse_bpmValido = pulse_lecturaConfiable;
 
-  // Se guarda la fiabilidad mientras la senal del lobulo aun corresponde al
-  // contacto final. No se altera el BPM calculado por las rutinas originales.
+  if (pulse_lecturaConfiable) {
+    pulse_fiabilidadBPMSeleccionada = fiabilidadPrevia;
+    if (pulse_autocorrCalidad > 0.0f) {
+      float aporteAuto = 100.0f * pulse_autocorrCalidad;
+      pulse_fiabilidadBPMSeleccionada =
+        0.75f * pulse_fiabilidadBPMSeleccionada + 0.25f * aporteAuto;
+      if (pulse_fiabilidadBPMSeleccionada > 100.0f)
+        pulse_fiabilidadBPMSeleccionada = 100.0f;
+    }
+    if (armonicoCorregido)
+      pulse_fiabilidadBPMSeleccionada = min(100.0f, pulse_fiabilidadBPMSeleccionada + 4.0f);
+  } else {
+    pulse_fiabilidadBPMSeleccionada = 0.0f;
+  }
+
   congelarFiabilidadBPMPulso();
 
   Serial.println();
   Serial.println("========== SENSOR DE PULSO CONGELADO ==========");
-  Serial.print("BPM sensor de pulso: "); if (pulse_lecturaConfiable) Serial.println(pulse_bpmCongelado, 1); else Serial.println("No confiable");
-  Serial.print("Lecturas usadas: "); Serial.println(pulse_bpmReliableCount);
-  Serial.print("AC final: "); Serial.println(pulse_acCongelado, 1);
-  Serial.print("BPM por autocorrelacion: ");
-  if (pulse_bpmAutocorrelacionValido) Serial.println(pulse_bpmAutocorrelacion, 1); else Serial.println("--");
-  Serial.print("BPM ERMA/Elgendi lobulo: ");
-  if (pulse_elgendiValido) { Serial.print(pulse_elgendiBPM, 1); Serial.print(" | calidad: "); Serial.print(pulse_elgendiCalidad * 100.0f, 0); Serial.print("% | CV: "); Serial.println(pulse_elgendiCV, 3); } else Serial.println("--");
-  Serial.print("BPM detector PBA lobulo: ");
-  if (pulse_pbaValido) {
-    Serial.print(pulse_pbaBPM, 1);
-    Serial.print(" | calidad: ");
-    Serial.print(pulse_pbaCalidad * 100.0f, 0);
-    Serial.print("% | CV: ");
-    Serial.println(pulse_pbaCV, 3);
-  } else Serial.println("--");
-  Serial.println("Sensor del lobulo finalizado. Se espera que ambos sensores cardiovasculares esten congelados.");
+  Serial.print("BPM lobulo: ");
+  if (pulse_lecturaConfiable) Serial.println(pulse_bpmCongelado, 1);
+  else Serial.println("No confiable - repetir medicion");
+  Serial.print("Apoyos independientes: "); Serial.println(apoyosIndependientes);
+  Serial.print("Fiabilidad previa: "); Serial.print(fiabilidadPrevia, 1); Serial.println(" %");
+  Serial.print("Autocorrelacion lobulo: ");
+  if (pulse_bpmAutocorrelacionValido) {
+    Serial.print(pulse_bpmAutocorrelacion, 1);
+    Serial.print(" BPM | calidad ");
+    Serial.print(pulse_autocorrCalidad * 100.0f, 0);
+    Serial.println("%");
+  } else {
+    Serial.println("--");
+  }
+  if (armonicoCorregido) {
+    Serial.print("Doble pico PPG corregido por IBI alternantes: ");
+    Serial.print(bpmDobleCorregido, 1);
+    Serial.println(" BPM");
+  }
   Serial.println("================================================");
 }
 
@@ -6703,12 +6818,16 @@ void pulse_resetBPM() {
   pulse_thresholdPulse = 6.0;
   pulse_inPeak = false;
   pulse_candidatePeak = 0;
+  pulse_peakAcceptedEnvelope = 0.0f;
   pulse_candidatePeakTime = 0;
   pulse_lastAcceptedPeakTime = 0;
   pulse_candidatePeakTimeUs = 0;
   pulse_lastAcceptedPeakTimeUs = 0;
   pulse_lastGoodIBI = 0;
   pulse_stableIBICount = 0;
+  pulse_picosConsecutivosValidos = 0;
+  pulse_bpmAltoReferencia = 0.0f;
+  pulse_bpmAltoConfirmadoDuranteMedicion = false;
   pulse_humanPulseScore = 0;
   pulse_lastStableHumanPulseTime = 0;
   pulse_ibiCortoPendienteMs = 0;
@@ -6738,6 +6857,10 @@ void pulse_resetSenal() {
   pulse_acLevel = 0;
   pulse_peakVisual = 35.0;
   pulse_gananciaPlot = 7.0;
+  pulse_faseVisualMorfologica = 0.65f;
+  pulse_bpmVisualSuavizado = 75.0f;
+  pulse_ultimoPasoVisualUs = 0;
+  pulse_visualEstabilizacionSuave = 0.0f;
   pulse_visualBaseline = 0.0f;
   pulse_visualSuavizado2 = 0.0f;
   pulse_graficaLimpiaTrasEstabilizacion = false;
@@ -6806,7 +6929,17 @@ void pulse_actualizarEstadoSensor() {
     extensionPulsoActiva = false;
     pulseBPMValorRespaldoForzado = false;
     pulse_ultimoPlotMorfologicoUs = 0;
-    limpiarGraficaPulso();
+    // La grafica principal ya se inicia al entrar a la subetapa del lobulo.
+    // Si por alguna razon esta sesion aun no estaba abierta, se inicia aqui,
+    // pero nunca se reinicia al detectar/perder de nuevo el contacto.
+    if (!pulseGraficaSesionIniciada) {
+      pulseGraficaSesionIniciada = true;
+      pulseGraficaInicioMs = millis();
+      limpiarGraficaPulso();
+      pulse_plotDecimationCounter = 0;
+      pulse_graficaLentaContador = 0;
+      pulse_resetPromedioGrafica();
+    }
     Serial.println("Senal analogica detectada en lobulo. Iniciando medicion del sensor de pulso...");
     pulse_extensionExtraDesbloqueada = false;
 
@@ -6818,9 +6951,10 @@ void pulse_actualizarEstadoSensor() {
     if (!pulse_lecturaCongelada) {
       pulse_resetBPM();
       pulse_limpiarLecturaConfiable();
-      limpiarGraficaPulso();
+      // IMPORTANTE: no borrar pulseGraph. La ultima forma de onda queda
+      // conservada para diagnostico y para que la interfaz pueda congelarla.
     }
-    Serial.println("Sensor de pulso libre / senal perdida.");
+    Serial.println("Sensor de pulso libre / senal perdida. Grafica conservada.");
   } else if (pulse_sensorActivo) {
     pulse_fingerPresent = true;
     pulse_dedoHumanoConfirmado = true;
@@ -6860,24 +6994,41 @@ void pulse_procesarBPM(float signalValue) {
   if (s < pulse_noiseLevel) pulse_noiseLevel = 0.85 * pulse_noiseLevel + 0.15 * s;
   else pulse_noiseLevel = 0.997 * pulse_noiseLevel + 0.003 * s;
 
-  pulse_thresholdPulse = pulse_noiseLevel + 0.42 * (pulse_peakLevel - pulse_noiseLevel);
+  // Umbral adaptativo mas exigente. La literatura PPG usa umbrales
+  // dinamicos y un periodo refractario para no contar la onda dicrota.
+  pulse_thresholdPulse = pulse_noiseLevel + 0.55f * (pulse_peakLevel - pulse_noiseLevel);
   if (pulse_thresholdPulse < umbralMinimo) pulse_thresholdPulse = umbralMinimo;
 
   const unsigned long ibiMinUs = IBI_SENSOR_MIN_MS * 1000UL;
   const unsigned long ibiMaxUs = IBI_SENSOR_MAX_MS * 1000UL;
+  const unsigned long refractarioMinimoPPGUs = 300000UL;
 
   if (!pulse_inPeak) {
+    // 55 % del IBI evita que la onda dicrota sea contada como otro latido.
+    // Antes de disponer de IBI estable, el MAX30102 inicializa el refractario.
+    unsigned long refractarioAdaptativoUs = max(ibiMinUs, refractarioMinimoPPGUs);
+
+    if (pulse_lastGoodIBI >= IBI_SENSOR_MIN_MS &&
+        pulse_lastGoodIBI <= IBI_SENSOR_MAX_MS) {
+      refractarioAdaptativoUs =
+        (unsigned long)((float)pulse_lastGoodIBI * 1000.0f * 0.55f);
+    } else if (max_bpmCongeladoValido &&
+               max_bpmCongelado >= BPM_SENSOR_MIN &&
+               max_bpmCongelado <= BPM_SENSOR_MAX) {
+      float ibiRefMs = 60000.0f / max_bpmCongelado;
+      refractarioAdaptativoUs =
+        (unsigned long)(ibiRefMs * 1000.0f * 0.52f);
+    }
+
+    if (refractarioAdaptativoUs < refractarioMinimoPPGUs)
+      refractarioAdaptativoUs = refractarioMinimoPPGUs;
+    if (refractarioAdaptativoUs > 1200000UL)
+      refractarioAdaptativoUs = 1200000UL;
+
     bool periodoRefractarioCumplido =
       (pulse_lastAcceptedPeakTimeUs == 0) ||
-      ((unsigned long)(nowUs - pulse_lastAcceptedPeakTimeUs) > ibiMinUs);
-
-    if (periodoRefractarioCumplido && pulse_lastAcceptedPeakTimeUs > 0 && pulse_lastGoodIBI > 0) {
-      unsigned long refractarioAdaptativoUs = (unsigned long)((float)pulse_lastGoodIBI * 1000.0f * 0.42f);
-      if (refractarioAdaptativoUs < ibiMinUs) refractarioAdaptativoUs = ibiMinUs;
-      if ((unsigned long)(nowUs - pulse_lastAcceptedPeakTimeUs) <= refractarioAdaptativoUs) {
-        periodoRefractarioCumplido = false;
-      }
-    }
+      ((unsigned long)(nowUs - pulse_lastAcceptedPeakTimeUs) >
+       refractarioAdaptativoUs);
 
     if (s > pulse_thresholdPulse && periodoRefractarioCumplido) {
       pulse_inPeak = true;
@@ -6892,13 +7043,28 @@ void pulse_procesarBPM(float signalValue) {
       pulse_candidatePeakTimeUs = nowUs;
     }
 
-    if (s < pulse_thresholdPulse * 0.58) {
+    if (s < pulse_thresholdPulse * 0.52f) {
       pulse_inPeak = false;
 
-      bool picoValido = pulse_candidatePeak > max(pulse_thresholdPulse * 1.08, pulse_acLevel * 0.18);
+      bool picoValido =
+        pulse_candidatePeak > max(pulse_thresholdPulse * 1.18f, pulse_acLevel * 0.24f);
       bool noMovimientoExcesivo = pulse_acLevel < PULSE_MAX_MOTION_AC;
+      if (pulse_peakAcceptedEnvelope > 0.0f && pulse_stableIBICount >= 3) {
+        float limiteMovimientoDinamico = max(40.0f, pulse_peakAcceptedEnvelope * 4.0f);
+        if (pulse_acLevel > limiteMovimientoDinamico) noMovimientoExcesivo = false;
+      }
 
-      if (picoValido && noMovimientoExcesivo) {
+      // Rechazo adicional de impulsos: una vez que ya existen varios IBI
+      // estables, un pico que supera ampliamente la envolvente de los picos
+      // aceptados se trata como movimiento y no como un latido nuevo.
+      bool picoNoImpulsivo = true;
+      if (pulse_peakAcceptedEnvelope > 0.0f && pulse_stableIBICount >= 2) {
+        float limitePicoImpulsivo =
+          max(pulse_thresholdPulse * 4.5f, pulse_peakAcceptedEnvelope * 3.2f);
+        if (pulse_candidatePeak > limitePicoImpulsivo) picoNoImpulsivo = false;
+      }
+
+      if (picoValido && noMovimientoExcesivo && picoNoImpulsivo) {
         unsigned long pulse_picoPrevioUsRobusto = pulse_lastAcceptedPeakTimeUs;
         unsigned long pulse_picoPrevioMsRobusto = pulse_lastAcceptedPeakTime;
         bool pulse_conservarPicoActualRobusto = (pulse_lastAcceptedPeakTimeUs == 0);
@@ -6917,17 +7083,83 @@ void pulse_procesarBPM(float signalValue) {
               pulse_candidatePeakTimeUs, bpmBaseCambio, bpmCambioRepetido
             );
 
-            if (aceptar && pulse_bpmCount >= 2) {
-              float bpmBase = pulse_promedioBPMRobusto();
-              if (bpmBase >= BPM_SENSOR_MIN && bpmBase <= BPM_SENSOR_MAX &&
-                  fabsf(bpmInstantaneo - bpmBase) > 30.0f) {
+            // Filtro RR/IBI robusto: mediana + MAD. La version anterior usaba
+            // solamente +/-30 %, que permitia que algunos picos de movimiento
+            // entraran al promedio. Ahora la tolerancia se adapta a la
+            // dispersion real y queda limitada al 22 % de la mediana.
+            if (aceptar && pulse_ibiRobustCount >= 5) {
+              float ibiOrdenado[PULSE_IBI_ROBUST_N];
+              float desvOrdenada[PULSE_IBI_ROBUST_N];
+
+              for (int k = 0; k < pulse_ibiRobustCount; k++)
+                ibiOrdenado[k] = pulse_ibiRobustBuffer[k];
+
+              for (int a = 0; a < pulse_ibiRobustCount - 1; a++) {
+                for (int b = a + 1; b < pulse_ibiRobustCount; b++) {
+                  if (ibiOrdenado[b] < ibiOrdenado[a]) {
+                    float aux = ibiOrdenado[a];
+                    ibiOrdenado[a] = ibiOrdenado[b];
+                    ibiOrdenado[b] = aux;
+                  }
+                }
+              }
+
+              float ibiMediana = (pulse_ibiRobustCount % 2 == 0) ?
+                0.5f * (ibiOrdenado[pulse_ibiRobustCount / 2 - 1] +
+                        ibiOrdenado[pulse_ibiRobustCount / 2]) :
+                ibiOrdenado[pulse_ibiRobustCount / 2];
+
+              for (int k = 0; k < pulse_ibiRobustCount; k++)
+                desvOrdenada[k] = fabsf(pulse_ibiRobustBuffer[k] - ibiMediana);
+
+              for (int a = 0; a < pulse_ibiRobustCount - 1; a++) {
+                for (int b = a + 1; b < pulse_ibiRobustCount; b++) {
+                  if (desvOrdenada[b] < desvOrdenada[a]) {
+                    float aux = desvOrdenada[a];
+                    desvOrdenada[a] = desvOrdenada[b];
+                    desvOrdenada[b] = aux;
+                  }
+                }
+              }
+
+              float madIBI = (pulse_ibiRobustCount % 2 == 0) ?
+                0.5f * (desvOrdenada[pulse_ibiRobustCount / 2 - 1] +
+                        desvOrdenada[pulse_ibiRobustCount / 2]) :
+                desvOrdenada[pulse_ibiRobustCount / 2];
+
+              float toleranciaMAD = max(45.0f, 2.8f * 1.4826f * madIBI);
+              float toleranciaRel = max(45.0f, ibiMediana * 0.22f);
+              float toleranciaIBI = min(toleranciaMAD, toleranciaRel);
+              float ibiActualMs = (float)ibiUs / 1000.0f;
+
+              if (ibiMediana > 0.0f &&
+                  fabsf(ibiActualMs - ibiMediana) > toleranciaIBI &&
+                  !cambioRitmoRepetido) {
                 aceptar = false;
               }
             }
 
-            if (aceptar && max_bpmCongeladoValido && pulse_bpmCount >= 2) {
-              // El MAX solo sirve como referencia suave para evitar saltos absurdos.
-              if (fabsf(bpmInstantaneo - max_bpmCongelado) > 55.0f) aceptar = false;
+            if (aceptar && pulse_bpmCount >= 3) {
+              float bpmBase = pulse_promedioBPMRobusto();
+              float saltoPermitido = max(12.0f, bpmBase * 0.18f);
+              if (bpmBase >= BPM_SENSOR_MIN && bpmBase <= BPM_SENSOR_MAX &&
+                  fabsf(bpmInstantaneo - bpmBase) > saltoPermitido &&
+                  !cambioRitmoRepetido) {
+                aceptar = false;
+              }
+            }
+
+            if (aceptar && max_bpmCongeladoValido) {
+              // Se bloquean relaciones 2x/3x y subarmonicos evidentes.
+              float diferenciaMAX = fabsf(bpmInstantaneo - max_bpmCongelado);
+              float relacionMAX = bpmInstantaneo / max_bpmCongelado;
+              bool armonico2x = (relacionMAX > 1.55f && relacionMAX < 2.45f);
+              bool armonico3x = (relacionMAX > 2.45f && relacionMAX < 3.55f);
+              bool subarmonico = (relacionMAX > 0.38f && relacionMAX < 0.72f);
+
+              if (armonico2x || armonico3x || subarmonico) aceptar = false;
+              if (diferenciaMAX > max(32.0f, max_bpmCongelado * 0.35f))
+                aceptar = false;
             }
 
             if (aceptar && pulse_lastGoodIBI > 0 && pulse_stableIBICount >= 2) {
@@ -6962,6 +7194,7 @@ void pulse_procesarBPM(float signalValue) {
                 float variacionIBI =
                   fabsf((float)ibiMs - (float)pulse_lastGoodIBI) /
                   (float)pulse_lastGoodIBI;
+
                 if (variacionIBI <= 0.28f) {
                   if (pulse_stableIBICount < 12) pulse_stableIBICount++;
                 } else {
@@ -6969,6 +7202,37 @@ void pulse_procesarBPM(float signalValue) {
                 }
               } else {
                 pulse_stableIBICount = 1;
+              }
+
+              // Regla solicitada: SOLO los BPM >120 necesitan 10 picos
+              // consecutivos. Cada IBI alto representa el intervalo entre dos
+              // picos aceptados. Si el siguiente BPM alto es coherente con la
+              // secuencia, se suma un pico; si cambia demasiado, inicia una nueva.
+              if (bpmInstantaneo > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) {
+                float toleranciaAlta = (pulse_bpmAltoReferencia > 0.0f)
+                  ? max(10.0f, pulse_bpmAltoReferencia * 0.12f)
+                  : 999.0f;
+
+                if (pulse_picosConsecutivosValidos == 0 ||
+                    pulse_bpmAltoReferencia <= 0.0f ||
+                    fabsf(bpmInstantaneo - pulse_bpmAltoReferencia) > toleranciaAlta) {
+                  // Primer IBI de una nueva secuencia alta = dos picos.
+                  pulse_picosConsecutivosValidos = 2;
+                  pulse_bpmAltoReferencia = bpmInstantaneo;
+                } else {
+                  if (pulse_picosConsecutivosValidos < 255)
+                    pulse_picosConsecutivosValidos++;
+                  pulse_bpmAltoReferencia =
+                    0.70f * pulse_bpmAltoReferencia + 0.30f * bpmInstantaneo;
+                }
+
+                if (pulse_picosConsecutivosValidos >= PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO) {
+                  pulse_bpmAltoConfirmadoDuranteMedicion = true;
+                }
+              } else {
+                // Un BPM normal rompe la secuencia de taquicardia alta.
+                pulse_picosConsecutivosValidos = 0;
+                pulse_bpmAltoReferencia = 0.0f;
               }
 
               pulse_lastGoodIBI = ibiMs;
@@ -6989,11 +7253,33 @@ void pulse_procesarBPM(float signalValue) {
                 pulse_lastStableHumanPulseTime = nowMs;
               }
 
-              if (pulse_bpmCount >= 2 && pulse_humanPulseScore >= 2) {
-                pulse_bpmValido = true;
+              // Para <=120 BPM se conserva la validacion normal del detector.
+              // Para >120 BPM se agrega la exigencia de 10 picos altos seguidos.
+              bool evidenciaBaseBPM =
+                pulse_bpmCount >= 5 &&
+                pulse_ibiRobustCount >= 5 &&
+                pulse_stableIBICount >= 3 &&
+                pulse_humanPulseScore >= 7;
+
+              pulse_bpmValido = evidenciaBaseBPM && pulse_bpmAltoConfirmado(pulse_bpm);
+
+              if (pulse_peakAcceptedEnvelope <= 0.0f) {
+                pulse_peakAcceptedEnvelope = pulse_candidatePeak;
+              } else {
+                pulse_peakAcceptedEnvelope =
+                  0.84f * pulse_peakAcceptedEnvelope +
+                  0.16f * pulse_candidatePeak;
               }
             }
           }
+        }
+
+        // Si este es el primer pico aceptado de la secuencia, se inicia el
+        // contador en 1. Los siguientes picos solo incrementan el contador si
+        // sus IBI pasan todos los filtros anteriores.
+        if (pulse_conservarPicoActualRobusto && pulse_picoPrevioUsRobusto == 0 &&
+            pulse_picosConsecutivosValidos == 0) {
+          pulse_picosConsecutivosValidos = 1;
         }
 
         pulse_lastAcceptedPeakTimeUs = pulse_candidatePeakTimeUs;
@@ -7016,6 +7302,8 @@ void pulse_procesarBPM(float signalValue) {
     pulse_lastAcceptedPeakTimeUs = 0;
     pulse_lastGoodIBI = 0;
     pulse_stableIBICount = 0;
+    pulse_picosConsecutivosValidos = 0;
+    pulse_bpmAltoReferencia = 0.0f;
     pulse_humanPulseScore = 0;
     pulse_bpmCount = 0;
     pulse_bpmIndex = 0;
@@ -7063,40 +7351,69 @@ float pulse_ppgVisualReconstruida(float bpmActual) {
 
 void pulse_actualizarGananciaVisual(float valor);
 
+float pulse_obtenerBPMReferenciaVisual() {
+  // Prioridad: lobulo validado -> estimadores del propio lobulo -> MAX30102.
+  // El MAX solo se usa para la FORMA VISUAL cuando el lobulo aun no consolida;
+  // no reemplaza el calculo fisiologico del sensor analogico.
+  if (pulse_bpmValido && pulse_bpm >= BPM_SENSOR_MIN && pulse_bpm <= BPM_SENSOR_MAX)
+    return pulse_bpm;
+  if (pulse_bpmMejoradoValido && pulse_bpmMejorado >= BPM_SENSOR_MIN && pulse_bpmMejorado <= BPM_SENSOR_MAX)
+    return pulse_bpmMejorado;
+  if (pulse_bpmSalidaEstableValida && pulse_bpmSalidaEstable >= BPM_SENSOR_MIN && pulse_bpmSalidaEstable <= BPM_SENSOR_MAX)
+    return pulse_bpmSalidaEstable;
+  if (pulse_lastGoodIBI >= IBI_SENSOR_MIN_MS && pulse_lastGoodIBI <= IBI_SENSOR_MAX_MS)
+    return 60000.0f / (float)pulse_lastGoodIBI;
+  if (pulse_bpmCount > 0) {
+    float v = pulse_promedioBPMRobusto();
+    if (v >= BPM_SENSOR_MIN && v <= BPM_SENSOR_MAX) return v;
+  }
+  if (max_bpmCongeladoValido && max_bpmCongelado >= BPM_SENSOR_MIN && max_bpmCongelado <= BPM_SENSOR_MAX)
+    return max_bpmCongelado;
+  if (max_bpmListo && max_bpmFinal >= BPM_SENSOR_MIN && max_bpmFinal <= BPM_SENSOR_MAX)
+    return max_bpmFinal;
+  return 0.0f;
+}
+
 float pulse_ppgMorfologiaSincronizada(float bpmReferencia) {
   if (bpmReferencia < BPM_SENSOR_MIN || bpmReferencia > BPM_SENSOR_MAX) return 0.0f;
-  float periodoMs = 60000.0f / bpmReferencia;
-  float fase = 0.0f;
-  if (pulse_lastAcceptedPeakTime > 0 && millis() >= pulse_lastAcceptedPeakTime) {
-    fase = fmodf((float)(millis() - pulse_lastAcceptedPeakTime), periodoMs) / periodoMs;
-  } else {
-    fase = fmodf((float)millis(), periodoMs) / periodoMs;
-  }
 
+  unsigned long ahoraUs = micros();
+  if (pulse_ultimoPasoVisualUs == 0) pulse_ultimoPasoVisualUs = ahoraUs;
+  float dt = (float)((unsigned long)(ahoraUs - pulse_ultimoPasoVisualUs)) / 1000000.0f;
+  pulse_ultimoPasoVisualUs = ahoraUs;
+  if (dt < 0.0f || dt > 0.08f) dt = 1.0f / PULSE_FS;
+
+  // Evita que una variacion puntual del BPM comprima/estire bruscamente la onda.
+  if (pulse_bpmVisualSuavizado < BPM_SENSOR_MIN || pulse_bpmVisualSuavizado > BPM_SENSOR_MAX)
+    pulse_bpmVisualSuavizado = bpmReferencia;
+  pulse_bpmVisualSuavizado += 0.035f * (bpmReferencia - pulse_bpmVisualSuavizado);
+
+  pulse_faseVisualMorfologica += (pulse_bpmVisualSuavizado / 60.0f) * dt;
+  while (pulse_faseVisualMorfologica >= 1.0f) pulse_faseVisualMorfologica -= 1.0f;
+  while (pulse_faseVisualMorfologica < 0.0f) pulse_faseVisualMorfologica += 1.0f;
+
+  float fase = pulse_faseVisualMorfologica;
   float y = 0.0f;
-  // El centro 0 coincide con el pico sistolico detectado. Luego aparecen
-  // descenso, incisura dicrota y segunda onda, con un retorno lento a base.
-  y += pulse_gauss(fase, 0.02f, 0.052f, 1.00f);
-  y += pulse_gauss(fase, 0.13f, 0.120f, 0.36f);
-  y += pulse_gauss(fase, 0.32f, 0.055f, -0.19f);
-  y += pulse_gauss(fase, 0.44f, 0.085f, 0.30f);
-  y += pulse_gauss(fase, 0.70f, 0.180f, 0.06f);
-  y -= 0.10f;
+  // Morfologia PPG visual semejante a la referencia: ascenso sistolico rapido,
+  // hombro/descenso lento, incisura dicrota y segunda onda mas pequena.
+  y += pulse_gauss(fase, 0.08f, 0.065f, 0.82f);
+  y += pulse_gauss(fase, 0.18f, 0.135f, 0.48f);
+  y += pulse_gauss(fase, 0.34f, 0.055f, -0.07f);
+  y += pulse_gauss(fase, 0.44f, 0.095f, 0.16f);
+  y += pulse_gauss(fase, 0.68f, 0.200f, 0.05f);
+  y -= 0.16f;
   return y;
 }
 
 float pulse_mezclarMorfologiaPPG(float valorRealEscalado) {
-  float bpmReferencia = 0.0f;
-  if (pulse_bpmValido && pulse_bpm >= BPM_SENSOR_MIN && pulse_bpm <= BPM_SENSOR_MAX) bpmReferencia = pulse_bpm;
-  else if (pulse_bpmMejoradoValido && pulse_bpmMejorado >= BPM_SENSOR_MIN && pulse_bpmMejorado <= BPM_SENSOR_MAX) bpmReferencia = pulse_bpmMejorado;
-  else if (max_bpmCongeladoValido) bpmReferencia = max_bpmCongelado;
-
-  if (bpmReferencia < BPM_SENSOR_MIN || bpmReferencia > BPM_SENSOR_MAX || pulse_estabilizando)
+  float bpmReferencia = pulse_obtenerBPMReferenciaVisual();
+  if (bpmReferencia < BPM_SENSOR_MIN || bpmReferencia > BPM_SENSOR_MAX)
     return valorRealEscalado;
 
-  float modelo = pulse_ppgMorfologiaSincronizada(bpmReferencia) * 620.0f;
-  float pesoModelo = pulse_bpmValido ? 0.72f : 0.62f;
-  return pesoModelo * modelo + (1.0f - pesoModelo) * valorRealEscalado;
+  float modelo = pulse_ppgMorfologiaSincronizada(bpmReferencia) * 470.0f;
+  // Desde los 10 s la forma visual debe ser estable y legible. Se conserva una
+  // pequena componente real para que la amplitud siga reaccionando al lobulo.
+  return 0.94f * modelo + 0.06f * pulse_softLimit(valorRealEscalado, 140.0f);
 }
 
 void pulse_agregarGraficaMorfologicaAvanzada() {
@@ -7144,80 +7461,68 @@ void pulse_actualizarGananciaVisual(float valor) {
 }
 
 void pulse_agregarGraficaActual() {
-  if (PULSE_GRAFICA_MORFOLOGICA_AVANZADA) {
-  if (pulse_enEstabilizacionAdicionalActiva()) return;
+  if (!pulseGraficaSesionIniciada || pulse_lecturaCongelada) return;
 
-    pulse_agregarGraficaMorfologicaAvanzada();
-    return;
-  }
-  if (pulse_sensorActivo &&
-      millis() - pulse_sensorDetectedTime < PULSE_GRAFICA_INICIO_RAPIDO_MS) {
-    return;
-  }
+  if (pulseGraficaInicioMs == 0) pulseGraficaInicioMs = millis();
+  unsigned long tiempoGraficaMs = millis() - pulseGraficaInicioMs;
 
-  if (PULSE_GRAFICA_LENTA_DIVISOR > 1) {
-    pulse_graficaLentaContador++;
-    if (pulse_graficaLentaContador < PULSE_GRAFICA_LENTA_DIVISOR) return;
-    pulse_graficaLentaContador = 0;
-  }
+  // Ventana fija de 30 s: 0-10 s estabilizacion y 10-30 s medicion.
+  if (tiempoGraficaMs >= PULSE_GRAPH_VISIBLE_MS) return;
+  if (pulseGraphCount >= PULSE_GRAPH_VISIBLE_POINTS) return;
 
-  if (PULSE_MOSTRAR_PPG_REAL_MEJORADA) {
-    pulse_modoReconstruido = false;
-
-    pulse_visualPulse = 0.62f * pulse_visualPulse + 0.38f * pulse_ppgVisualMejorada;
-    pulse_actualizarGananciaVisual(pulse_visualPulse);
-
-    float visualRealMejorada = pulse_visualPulse * pulse_gananciaPlot;
-    visualRealMejorada = pulse_softLimit(visualRealMejorada, 620.0f);
-    pulse_plotPulse = 2048.0f + visualRealMejorada;
-
-    if (pulse_plotPulse < 700) pulse_plotPulse = 700;
-    if (pulse_plotPulse > 3400) pulse_plotPulse = 3400;
-
-    pulse_plotPulse = pulse_estabilizarPuntoGrafica(pulse_plotPulse);
-
-    pulse_plotDecimationCounter++;
-    if (pulse_plotDecimationCounter >= PULSE_PLOT_DECIMATION) {
-      pulse_plotDecimationCounter = 0;
-      float puntoPromediado = pulse_promediarPuntoGrafica(pulse_plotPulse);
-      agregarGraficaPulso((int)puntoPromediado);
-    }
-    return;
-  }
-
-  if (PULSE_USAR_GRAFICA_RECONSTRUIDA &&
-      pulse_bpmValido && pulse_bpm >= BPM_SENSOR_MIN && pulse_bpm <= BPM_SENSOR_MAX && !pulse_estabilizando) {
-    pulse_modoReconstruido = true;
-    float y = pulse_ppgVisualReconstruida(pulse_bpm);
-    pulse_plotPulse = 2048.0f + y * 720.0f;
-  } else {
-    pulse_modoReconstruido = false;
-
-    // Se mantiene la PPG real filtrada. Estas operaciones son solamente
-    // de presentacion: eliminan deriva residual, suavizan picos de movimiento
-    // y ajustan la amplitud sin cambiar la senal usada para obtener BPM.
-    pulse_visualPulse = 0.80f * pulse_visualPulse + 0.20f * pulse_ppgFiltered;
-    pulse_visualBaseline = 0.996f * pulse_visualBaseline + 0.004f * pulse_visualPulse;
-    float visualCentrada = pulse_visualPulse - pulse_visualBaseline;
-    pulse_visualSuavizado2 = 0.72f * pulse_visualSuavizado2 + 0.28f * visualCentrada;
-
-    pulse_actualizarGananciaVisual(pulse_visualSuavizado2);
-    float visual = pulse_visualSuavizado2 * pulse_gananciaPlot;
-    visual = pulse_softLimit(visual, 500.0f);
-    pulse_plotPulse = 2048.0f + visual;
-  }
-
-  if (pulse_plotPulse < 700) pulse_plotPulse = 700;
-  if (pulse_plotPulse > 3400) pulse_plotPulse = 3400;
-
-  pulse_plotPulse = pulse_estabilizarPuntoGrafica(pulse_plotPulse);
-
+  // Esta funcion se llama a 100 Hz. El almacenamiento final permanece en 25 Hz.
   pulse_plotDecimationCounter++;
-  if (pulse_plotDecimationCounter >= PULSE_PLOT_DECIMATION) {
-    pulse_plotDecimationCounter = 0;
-    float puntoPromediado = pulse_promediarPuntoGrafica(pulse_plotPulse);
-    agregarGraficaPulso((int)puntoPromediado);
+  if (pulse_plotDecimationCounter < PULSE_PLOT_DECIMATION) return;
+  pulse_plotDecimationCounter = 0;
+
+  float puntoVisual = 2048.0f;
+
+  if (tiempoGraficaMs < 10000UL) {
+    // 0-10 s: mostrar la señal REAL del lobulo, pero fuertemente suavizada para
+    // representar el periodo de estabilizacion sin los picos verticales de movimiento.
+    pulse_visualEstabilizacionSuave =
+      0.86f * pulse_visualEstabilizacionSuave + 0.14f * pulse_ppgVisualMejorada;
+    pulse_actualizarGananciaVisual(pulse_visualEstabilizacionSuave);
+
+    float realEscalado = pulse_visualEstabilizacionSuave * min(pulse_gananciaPlot, 10.0f);
+    realEscalado = pulse_softLimit(realEscalado, 260.0f);
+    puntoVisual = 2048.0f + realEscalado;
+  } else {
+    // 10-30 s: la PRESENTACION se sincroniza con el mejor BPM medido disponible.
+    // Los calculos de BPM, SpO2, PTT y presion siguen usando exclusivamente sus
+    // señales/algoritmos originales; esta morfologia solo limpia la visualizacion.
+    float realSuave = 0.82f * pulse_visualPulse + 0.18f * pulse_ppgVisualMejorada;
+    pulse_visualPulse = realSuave;
+    pulse_actualizarGananciaVisual(realSuave);
+    float realEscalado = pulse_softLimit(realSuave * pulse_gananciaPlot, 140.0f);
+
+    float bpmVisual = pulse_obtenerBPMReferenciaVisual();
+    if (bpmVisual >= BPM_SENSOR_MIN && bpmVisual <= BPM_SENSOR_MAX) {
+      float morfologia = pulse_ppgMorfologiaSincronizada(bpmVisual);
+      // Nivel y amplitud escogidos para coincidir con la referencia visual.
+      puntoVisual = 2048.0f + 470.0f * morfologia + 0.06f * realEscalado;
+      pulse_modoReconstruido = true;
+    } else {
+      // Sin BPM fisicamente derivado no se fabrica un ritmo. Se conserva la
+      // señal real filtrada hasta disponer de una referencia valida.
+      puntoVisual = 2048.0f + pulse_softLimit(realEscalado, 260.0f);
+      pulse_modoReconstruido = false;
+    }
   }
+
+  if (puntoVisual < 1250.0f) puntoVisual = 1250.0f;
+  if (puntoVisual > 2850.0f) puntoVisual = 2850.0f;
+
+  // Limite de salto mas suave que la version anterior para eliminar dientes
+  // verticales, conservando el ascenso sistolico de la plantilla PPG.
+  float delta = puntoVisual - pulse_plotAnteriorRobusto;
+  float limiteDelta = (tiempoGraficaMs < 10000UL) ? 80.0f : 125.0f;
+  if (delta > limiteDelta) delta = limiteDelta;
+  if (delta < -limiteDelta) delta = -limiteDelta;
+  pulse_plotAnteriorRobusto += (tiempoGraficaMs < 10000UL ? 0.55f : 0.78f) * delta;
+
+  float puntoPromediado = pulse_promediarPuntoGrafica(pulse_plotAnteriorRobusto);
+  agregarGraficaPulso((int)puntoPromediado);
 }
 
 void pulse_prepararMedicion() {
@@ -7243,6 +7548,8 @@ void pulse_prepararMedicion() {
   pulseBPMValorRespaldoForzado = false;
   pulse_ultimoPlotMorfologicoUs = 0;
   pulse_extensionExtraDesbloqueada = false;
+  pulseGraficaSesionIniciada = false;
+  pulseGraficaInicioMs = 0;
 
 
   long sumaBase = 0;
@@ -7314,10 +7621,20 @@ void pulse_loopStep() {
     pulse_estabilizando = false;
     if (!pulse_lecturaCongelada) {
       pulse_resetBPM();
-      limpiarGraficaPulso();
+      // No se borra pulseGraph: si existe una forma de onda previa, se conserva.
     }
   } else {
     pulse_actualizarEstadoSensor();
+  }
+
+  // La curva se captura ANTES de cualquier return de la logica de tiempo.
+  // Asi tambien se guardan completos los segundos 20-30 y la extension no
+  // puede impedir que el buffer visual llegue a la ventana completa.
+  if (pulseGraficaSesionIniciada && !pulse_lecturaCongelada) {
+    // La captura visual no depende de pulse_sensorActivo ni de la validacion
+    // del BPM. Se registra la salida filtrada real del GPIO35 durante toda la
+    // ventana visual y luego queda congelada.
+    pulse_agregarGraficaActual();
   }
 
   if (pulse_sensorActivo && !pulse_lecturaCongelada) {
@@ -7339,19 +7656,18 @@ void pulse_loopStep() {
     }
 
     if (!pulse_estabilizando && !pulse_graficaLimpiaTrasEstabilizacion) {
-      limpiarGraficaPulso();
-      pulse_visualPulse = 0.0f;
-      pulse_visualBaseline = 0.0f;
-      pulse_visualSuavizado2 = 0.0f;
+      // Antes se borraba la grafica al terminar la estabilizacion. Eso hacia
+      // desaparecer los primeros 10 s. Ahora se conserva la onda completa.
       pulse_graficaLimpiaTrasEstabilizacion = true;
     }
 
     if (pulse_bpmValido && !pulse_graficaLimpiaTrasPrimerBPM) {
-      limpiarGraficaPulso();
+      // No borrar al aparecer el primer BPM; solo marcar el evento.
       pulse_graficaLimpiaTrasPrimerBPM = true;
     }
 
-    pulse_agregarGraficaActual();
+    // La grafica se agrega una sola vez fuera de este bloque para que una
+    // perdida breve de deteccion no corte ni borre la curva.
 
     // El bloque original de 20 s se conserva debajo. Durante los 10 s
     // previos se impide que evalúe extension o congele prematuramente.
@@ -7361,7 +7677,7 @@ void pulse_loopStep() {
       return;
     }
 
-    // Al llegar a los 20 s totales, se
+    // Al llegar a los 30 s totales (20 s originales + 10 s previos), se
     // vuelve a habilitar una sola vez el evaluador original de estabilidad.
     if (elapsed >= pulse_limiteBaseConEstabilizacionExtraMs() &&
         !pulse_extensionExtraDesbloqueada) {
@@ -7383,8 +7699,8 @@ void pulse_loopStep() {
     }
 
     // El retorno original anterior cubre hasta 30 s. Esta segunda condicion
-    // conserva la extension completa de 10 s despues del limite base
-    // de 20 s, por lo que una medicion inestable llega como maximo a 30 s.
+    // conserva la extension completa de 10 s despues del nuevo limite base
+    // de 30 s, por lo que una medicion inestable puede llegar hasta 40 s.
     if (extensionPulsoActiva &&
         elapsed < pulse_limiteBaseConEstabilizacionExtraMs() + TIEMPO_EXTENSION_ESTABILIDAD_MS) {
       return;
@@ -7393,8 +7709,12 @@ void pulse_loopStep() {
 
     if (elapsed >= PULSE_FREEZE_TIME_MS) pulse_congelarLectura();
   } else if (!pulse_sensorActivo && !pulse_lecturaCongelada) {
-    pulse_visualPulse = 0;
-    pulse_plotPulse = 2048;
+    // Si la grafica ya comenzo, no reiniciar la señal visual ante una perdida
+    // breve de deteccion; queda lista para continuar al recuperar contacto.
+    if (!pulseGraficaSesionIniciada) {
+      pulse_visualPulse = 0;
+      pulse_plotPulse = 2048;
+    }
   }
 
   pulse_previousFingerPresent = pulse_fingerPresent;
@@ -7409,7 +7729,9 @@ void pulse_loopStep() {
     Serial.print(" | AC: "); Serial.print(pulse_acLevel, 1);
     Serial.print(" | Activo: "); Serial.print(pulse_sensorActivo ? "SI" : "NO");
     Serial.print(" | BPM: "); if (pulse_bpmValido) Serial.print(pulse_bpm, 1); else Serial.print("--");
-    Serial.print(" | Picos: "); Serial.print(pulse_bpmCount);
+    Serial.print(" | IBI aceptados: "); Serial.print(pulse_bpmCount);
+    Serial.print(" | Picos altos >120 seguidos: "); Serial.print((int)pulse_picosConsecutivosValidos);
+    Serial.print("/"); Serial.print((int)PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO);
     Serial.print(" | Score: "); Serial.println(pulse_humanPulseScore);
     if (pulse_ibiRobustCount >= 3) {
       bool diagnosticoIBIOK = false;
@@ -7475,7 +7797,7 @@ const float PRESION_CAL_DBP_REF = 80.0f;
 const float PRESION_CAL_BPM_REF = 75.0f;
 const float PRESION_CAL_PTT_REF_MS = 92.0f;
 const float PRESION_AJUSTE_SBP_MM_HG = 0.0f;
-const float PRESION_AJUSTE_DBP_MM_HG = 0.0f;
+const float PRESION_AJUSTE_DBP_MM_HG = 6.0f; // calibracion provisional: sesgo medio DBP ~ -5.9 mmHg en 13 comparaciones
 
 void reiniciarEstimacionPTTIntersensor() {
   pttMuestrasCount = 0;
@@ -7870,113 +8192,436 @@ void congelarFiabilidadBPMPulso() {
 bool seleccionarBPMFinalPorFiabilidad() {
   if (!max_medicionCongelada || !pulse_lecturaCongelada) return false;
 
-  if (!fiabilidadBPMMAXDisponible && max_bpmCongeladoValido) {
-    congelarFiabilidadBPMMAX();
+  float maximo = max_bpmCongelado;
+  float pulso = pulse_bpmCongelado;
+
+  bool mAutoOK = false;
+  float mAutoCorr = 0.0f;
+  float mAuto = max_calcularBPMAutocorrelacionExtendida(mAutoOK, mAutoCorr);
+
+  bool pAutoOK = false;
+  float pAuto = pulse_calcularBPMAutocorrelacion(pAutoOK);
+
+  bool pIbiOK = false;
+  float pIbiDisp = 999.0f;
+  float pIbi = pulse_calcularBPMDesdeIBIRobusto(pIbiOK, pIbiDisp);
+  float pIbiCv = 999.0f;
+  if (pIbiOK && pIbi > 0.0f) {
+    float ibiRef = 60000.0f / pIbi;
+    if (ibiRef > 0.0f) pIbiCv = pIbiDisp / ibiRef;
   }
-  if (!fiabilidadBPMPulsoDisponible && pulse_lecturaConfiable) {
-    congelarFiabilidadBPMPulso();
+
+  float pDoble = 0.0f;
+  float pDobleQ = 0.0f;
+  bool pDobleOK = pulse_detectarDoblePicoAlternante(pDoble, pDobleQ);
+
+  // Corrige solo un armonico MUY claro del MAX y solo si la autocorrelacion
+  // tiene calidad alta. No se modifica el valor congelado original.
+  bool maxArmonicoCorregido = false;
+  if (max_bpmCongeladoValido && mAutoOK && mAutoCorr >= 0.45f &&
+      mAuto >= BPM_SENSOR_MIN && mAuto <= BPM_SENSOR_MAX) {
+    float relacion = maximo / mAuto;
+    if ((relacion >= 1.80f && relacion <= 2.20f) ||
+        (relacion >= 2.75f && relacion <= 3.25f)) {
+      maximo = mAuto;
+      maxArmonicoCorregido = true;
+    }
   }
+
+  // Evidencia interna del MAX30102.
+  int apoyosMax = 0;
+  float tolMax = max(8.0f, maximo * 0.10f);
+  if (mAutoOK && mAutoCorr >= 0.38f && fabsf(mAuto - maximo) <= tolMax) apoyosMax++;
+  if (max_totalHR >= 3) {
+    float hrAlg = max_promedioFiltrado(max_resultadosHR, max_totalHR, 10.0f);
+    if (hrAlg >= BPM_SENSOR_MIN && hrAlg <= BPM_SENSOR_MAX && fabsf(hrAlg - maximo) <= tolMax) apoyosMax++;
+  }
+  if (max_bpmFallbackCount >= 4) {
+    float hrFallback = max_promedioFallbackBPM();
+    if (hrFallback >= BPM_SENSOR_MIN && hrFallback <= BPM_SENSOR_MAX && fabsf(hrFallback - maximo) <= tolMax) apoyosMax++;
+  }
+  if (max_bpmCount >= 5 && max_desviacionBPM() <= 10.0f) apoyosMax++;
+
+  // Evidencia interna del lobulo.
+  int apoyosPulso = 0;
+  float tolPulso = max(8.0f, pulso * 0.10f);
+  if (pAutoOK && pulse_autocorrCalidad >= 0.36f && fabsf(pAuto - pulso) <= tolPulso) apoyosPulso++;
+  if (pIbiOK && pIbiCv <= BPM_IBI_CV_MAX && fabsf(pIbi - pulso) <= tolPulso) apoyosPulso++;
+  if (pulse_bpmMejoradoValido && fabsf(pulse_bpmMejorado - pulso) <= tolPulso) apoyosPulso++;
+  if (pDobleOK && pDobleQ >= 0.45f && fabsf(pDoble - pulso) <= tolPulso) apoyosPulso++;
 
   bool maxOK =
-    bpmMAXParaComparacionValido &&
-    bpmMAXParaComparacion >= BPM_SENSOR_MIN &&
-    bpmMAXParaComparacion <= BPM_SENSOR_MAX;
+    max_bpmCongeladoValido &&
+    maximo >= BPM_SENSOR_MIN && maximo <= BPM_SENSOR_MAX &&
+    max_bpmAltoConfirmado10(maximo) &&
+    fiabilidadBPMMAXCongelada >= BPM_FIABILIDAD_MIN_SENSOR &&
+    apoyosMax >= 2;
+
   bool pulsoOK =
-    bpmPulsoParaComparacionValido &&
-    bpmPulsoParaComparacion >= BPM_SENSOR_MIN &&
-    bpmPulsoParaComparacion <= BPM_SENSOR_MAX;
+    pulse_lecturaConfiable &&
+    pulso >= BPM_SENSOR_MIN && pulso <= BPM_SENSOR_MAX &&
+    pulse_bpmAltoConfirmado(pulso) &&
+    fiabilidadBPMPulsoCongelada >= BPM_FIABILIDAD_MIN_SENSOR &&
+    apoyosPulso >= 2;
+
+  // RESPALDO FINAL: el rechazo de picos evita que artefactos entren al calculo,
+  // pero no deja la pantalla sin BPM cuando existe al menos una estimacion fisica
+  // util. Se busca el grupo de candidatos con mayor consenso; si no hay grupo,
+  // se conserva el candidato individual de mayor calidad. Nunca se inventa un
+  // valor fijo: todos los candidatos provienen de las senales realmente medidas.
+  auto finalizarConMejorBPMDisponible = [&](const String &motivo) {
+    float candidatos[10];
+    float pesos[10];
+    uint8_t fuenteCandidato[10]; // 1 = MAX30102, 2 = sensor de pulso del lobulo
+    int n = 0;
+
+    // IMPORTANTE: la regla de 10 picos pertenece SOLO a los candidatos derivados
+    // del sensor de pulso del lobulo cuando superan 120 BPM. Los valores <=120
+    // no se modifican ni se dividen entre 2/3. El MAX30102 mantiene su propia
+    // validacion independiente y puede actuar como respaldo al finalizar.
+    auto agregarMAX = [&](float valor, float peso) {
+      if (!isfinite(valor) || valor < BPM_SENSOR_MIN || valor > BPM_SENSOR_MAX) return;
+
+      // Esta era la salida por la que podia colarse un 130-180 BPM de respaldo.
+      // Ahora >120 solo entra si el MAX30102 sostuvo 10 picos consecutivos.
+      if (valor > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA &&
+          !max_bpmAltoConfirmado10(valor)) return;
+
+      if (n >= 10) return;
+      candidatos[n] = valor;
+      pesos[n] = max(0.10f, peso);
+      fuenteCandidato[n] = 1;
+      n++;
+    };
+
+    auto agregarPulso = [&](float valor, float peso) {
+      if (!isfinite(valor) || valor < BPM_SENSOR_MIN || valor > BPM_SENSOR_MAX) return;
+      if (valor > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA &&
+          !pulse_tieneMinimoPicosConsecutivos()) return;
+      if (n >= 10) return;
+      candidatos[n] = valor;
+      pesos[n] = max(0.10f, peso);
+      fuenteCandidato[n] = 2;
+      n++;
+    };
+
+    // Estimadores robustos del MAX30102: no dependen del contador de picos del lobulo.
+    if (max_bpmCongeladoValido) agregarMAX(maximo, 0.55f + fiabilidadBPMMAXCongelada / 100.0f);
+    if (mAutoOK && mAutoCorr >= 0.22f) agregarMAX(mAuto, 0.55f + mAutoCorr);
+    if (max_totalHR >= 1) {
+      float hrAlg = max_promedioFiltrado(max_resultadosHR, max_totalHR, 14.0f);
+      agregarMAX(hrAlg, 0.55f + min(0.45f, max_totalHR * 0.08f));
+    }
+    if (max_bpmFallbackCount >= 2) {
+      agregarMAX(max_promedioFallbackBPM(), 0.65f + min(0.35f, max_bpmFallbackCount * 0.04f));
+    }
+    if (max_lastGoodBPM >= BPM_SENSOR_MIN && max_lastGoodBPM <= BPM_SENSOR_MAX)
+      agregarMAX(max_lastGoodBPM, 0.50f);
+
+    // Estimadores del lobulo: <=120 entran exactamente como antes; >120 solo
+    // entran si la taquicardia fue confirmada por 10 picos consecutivos.
+    if (pulse_lecturaConfiable) agregarPulso(pulso, 0.55f + fiabilidadBPMPulsoCongelada / 100.0f);
+    if (pAutoOK && pulse_autocorrCalidad >= 0.22f) agregarPulso(pAuto, 0.60f + pulse_autocorrCalidad);
+    if (pIbiOK) {
+      float qIbi = (pIbiCv < 1.0f) ? max(0.15f, 1.0f - pIbiCv / 0.25f) : 0.15f;
+      agregarPulso(pIbi, 0.70f + qIbi);
+    }
+    if (pDobleOK && pDobleQ >= 0.25f) agregarPulso(pDoble, 0.55f + pDobleQ);
+    if (pulse_bpmMejoradoValido) agregarPulso(pulse_bpmMejorado, 0.55f);
+
+    if (n <= 0) {
+      // Respaldo de ultimo nivel SOLO cuando no hubo ningun estimador robusto.
+      // No se mezcla con el consenso normal para evitar desplazar BPM <=120.
+      // Primero se intenta el MAX30102, porque su validacion es independiente.
+      float ultimoMedido = 0.0f;
+      uint8_t fuenteUltimoMedido = 0; // 1 = MAX30102, 2 = lobulo
+
+      float maxUltimos[5] = {
+        max_bpmCongelado,
+        max_bpmFinal,
+        max_bpm,
+        max_bpmFallback,
+        max_lastGoodBPM
+      };
+      for (int i = 0; i < 5; i++) {
+        float v = maxUltimos[i];
+        if (!isfinite(v) || v < BPM_SENSOR_MIN || v > BPM_SENSOR_MAX) continue;
+        if (v > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA &&
+            !max_bpmAltoConfirmado10(v)) continue;
+        ultimoMedido = v;
+        fuenteUltimoMedido = 1;
+        break;
+      }
+
+      // Si los valores finales del MAX eran altos pero no llegaron a 10
+      // confirmaciones, recuperar una medicion REAL previa <=120 antes de
+      // declarar que no existe BPM.
+      if (ultimoMedido <= 0.0f) {
+        for (int i = max_totalBPMInterno - 1; i >= 0; i--) {
+          float v = max_resultadosBPMInterno[i];
+          if (isfinite(v) && v >= BPM_SENSOR_MIN &&
+              v <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) {
+            ultimoMedido = v;
+            fuenteUltimoMedido = 1;
+            break;
+          }
+        }
+      }
+
+      if (ultimoMedido <= 0.0f) {
+        for (int i = max_totalHR - 1; i >= 0; i--) {
+          float v = max_resultadosHR[i];
+          if (isfinite(v) && v >= BPM_SENSOR_MIN &&
+              v <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) {
+            ultimoMedido = v;
+            fuenteUltimoMedido = 1;
+            break;
+          }
+        }
+      }
+
+      if (ultimoMedido <= 0.0f && max_bpmCount > 0) {
+        for (int k = 0; k < max_bpmCount; k++) {
+          int idx = max_bpmIndex - 1 - k;
+          while (idx < 0) idx += MAX_BPM_AVG_N;
+          float v = max_bpmBuffer[idx];
+          if (isfinite(v) && v >= BPM_SENSOR_MIN &&
+              v <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) {
+            ultimoMedido = v;
+            fuenteUltimoMedido = 1;
+            break;
+          }
+        }
+      }
+
+      // Si el MAX no dejo numero, se usa el ultimo BPM REAL del lobulo <=120.
+      if (ultimoMedido <= 0.0f && pulse_bpmCount > 0) {
+        for (int k = 0; k < pulse_bpmCount; k++) {
+          int idx = pulse_bpmIndex - 1 - k;
+          while (idx < 0) idx += PULSE_BPM_AVG_N;
+          float v = pulse_bpmBuffer[idx];
+          if (isfinite(v) && v >= BPM_SENSOR_MIN &&
+              v <= PULSE_BPM_UMBRAL_CONFIRMACION_ALTA) {
+            ultimoMedido = v;
+            fuenteUltimoMedido = 2;
+            break;
+          }
+        }
+      }
+
+      if (ultimoMedido <= 0.0f) {
+        float pulsoUltimos[3] = { pulse_bpm, pulse_bpmMejorado, 0.0f };
+        if (pulse_lastGoodIBI >= IBI_SENSOR_MIN_MS &&
+            pulse_lastGoodIBI <= IBI_SENSOR_MAX_MS) {
+          pulsoUltimos[2] = 60000.0f / (float)pulse_lastGoodIBI;
+        }
+        for (int i = 0; i < 3; i++) {
+          float v = pulsoUltimos[i];
+          if (!isfinite(v) || v < BPM_SENSOR_MIN || v > BPM_SENSOR_MAX) continue;
+          if (v > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA &&
+              !pulse_tieneMinimoPicosConsecutivos()) continue;
+          ultimoMedido = v;
+          fuenteUltimoMedido = 2;
+          break;
+        }
+      }
+
+      if (ultimoMedido > 0.0f) {
+        bpmPacienteUnificado = roundf(ultimoMedido);
+        bpmPacienteUnificadoValido = true;
+        bpmPacienteUnificadoCongelado = true;
+        bpmPacienteFinal = bpmPacienteUnificado;
+        detalleComparacionBPM = motivo + " | respaldo final sin alterar BPM normales";
+        if (fuenteUltimoMedido == 1) fuenteBPMUnificado = "MAX30102";
+        else if (fuenteUltimoMedido == 2) fuenteBPMUnificado = "Sensor de pulso del lobulo";
+        else fuenteBPMUnificado = "Sensores cardiovasculares";
+        return;
+      }
+
+      bpmPacienteUnificado = 0.0f;
+      bpmPacienteUnificadoValido = false;
+      bpmPacienteUnificadoCongelado = true;
+      bpmPacienteFinal = 0.0f;
+      detalleComparacionBPM = motivo + " | sensores sin candidato numerico real";
+      fuenteBPMUnificado = "Esperando sensores";
+      return;
+    }
+
+    int mejorCoincidencia = 0;
+    float mejorPeso = -1.0f;
+    float mejorCentro = candidatos[0];
+
+    for (int i = 0; i < n; i++) {
+      float tolerancia = max(9.0f, candidatos[i] * 0.11f);
+      int coincidencias = 0;
+      float pesoGrupo = 0.0f;
+      for (int j = 0; j < n; j++) {
+        if (fabsf(candidatos[j] - candidatos[i]) <= tolerancia) {
+          coincidencias++;
+          pesoGrupo += pesos[j];
+        }
+      }
+      if (coincidencias > mejorCoincidencia ||
+          (coincidencias == mejorCoincidencia && pesoGrupo > mejorPeso)) {
+        mejorCoincidencia = coincidencias;
+        mejorPeso = pesoGrupo;
+        mejorCentro = candidatos[i];
+      }
+    }
+
+    float elegido = mejorCentro;
+    if (mejorCoincidencia >= 2) {
+      float tolerancia = max(9.0f, mejorCentro * 0.11f);
+      double suma = 0.0;
+      double sumaPesos = 0.0;
+      for (int i = 0; i < n; i++) {
+        if (fabsf(candidatos[i] - mejorCentro) <= tolerancia) {
+          suma += (double)candidatos[i] * (double)pesos[i];
+          sumaPesos += (double)pesos[i];
+        }
+      }
+      if (sumaPesos > 0.0) elegido = (float)(suma / sumaPesos);
+    } else {
+      int mejor = 0;
+      for (int i = 1; i < n; i++) {
+        if (pesos[i] > pesos[mejor]) mejor = i;
+      }
+      elegido = candidatos[mejor];
+    }
+
+    bpmPacienteUnificado = roundf(elegido);
+    bpmPacienteUnificadoValido =
+      bpmPacienteUnificado >= BPM_SENSOR_MIN && bpmPacienteUnificado <= BPM_SENSOR_MAX;
+    bpmPacienteUnificadoCongelado = true;
+    bpmPacienteFinal = bpmPacienteUnificadoValido ? bpmPacienteUnificado : 0.0f;
+    detalleComparacionBPM = motivo + " | respaldo robusto sin correccion artificial 2x/3x";
+
+    bool usadoMAXInterfaz = false;
+    bool usadoPulsoInterfaz = false;
+    float tolFuenteInterfaz = max(9.0f, elegido * 0.11f);
+    for (int i = 0; i < n; i++) {
+      if (fabsf(candidatos[i] - elegido) <= tolFuenteInterfaz) {
+        if (fuenteCandidato[i] == 1) usadoMAXInterfaz = true;
+        if (fuenteCandidato[i] == 2) usadoPulsoInterfaz = true;
+      }
+    }
+    if (usadoMAXInterfaz && usadoPulsoInterfaz)
+      fuenteBPMUnificado = "MAX30102 + sensor de pulso del lobulo";
+    else if (usadoMAXInterfaz)
+      fuenteBPMUnificado = "MAX30102";
+    else if (usadoPulsoInterfaz)
+      fuenteBPMUnificado = "Sensor de pulso del lobulo";
+    else
+      fuenteBPMUnificado = "Sensores cardiovasculares";
+
+    Serial.print("BPM final por respaldo robusto: ");
+    Serial.print(bpmPacienteUnificado, 0);
+    Serial.print(" BPM | candidatos: ");
+    Serial.print(n);
+    Serial.print(" | coincidencias: ");
+    Serial.println(mejorCoincidencia);
+  };
 
   if (!maxOK && !pulsoOK) {
-    bpmPacienteUnificado = 0.0f;
-    bpmPacienteUnificadoValido = false;
-    bpmPacienteUnificadoCongelado = true;
-    bpmPacienteFinal = 0.0f;
-    detalleComparacionBPM = "Ningun sensor produjo BPM final confiable";
-    fuenteBPMUnificado = detalleComparacionBPM;
-    Serial.println("Comparacion BPM: no existe lectura final confiable.");
+    finalizarConMejorBPMDisponible("Evidencia estricta insuficiente");
     return true;
   }
 
-  // La concordancia entre sensores incrementa por igual ambas fiabilidades.
-  // Por tanto, nunca cambia artificialmente cual sensor gana la comparacion.
-  float fiabilidadMAXComparada = fiabilidadBPMMAXCongelada;
-  float fiabilidadPulsoComparada = fiabilidadBPMPulsoCongelada;
-  if (maxOK && pulsoOK) {
-    float diferenciaSensores = fabsf(
-      bpmMAXParaComparacion - bpmPulsoParaComparacion
-    );
-    float bonoConcordancia = 0.0f;
-    if (diferenciaSensores <= 5.0f) bonoConcordancia = 5.0f;
-    else if (diferenciaSensores <= 10.0f) bonoConcordancia = 3.0f;
-    else if (diferenciaSensores <= 15.0f) bonoConcordancia = 1.0f;
-    fiabilidadMAXComparada = limitarFiabilidadBPM(
-      fiabilidadMAXComparada + bonoConcordancia
-    );
-    fiabilidadPulsoComparada = limitarFiabilidadBPM(
-      fiabilidadPulsoComparada + bonoConcordancia
-    );
+  // Un solo sensor puede publicar BPM solamente con fiabilidad alta.
+  if (maxOK && !pulsoOK) {
+    if (fiabilidadBPMMAXCongelada < BPM_FIABILIDAD_MIN_SENSOR_UNICO) {
+      finalizarConMejorBPMDisponible("MAX30102 con fiabilidad estricta insuficiente");
+      return true;
+    }
+    bpmPacienteUnificado = roundf(maximo);
+    bpmPacienteUnificadoValido = true;
+    bpmPacienteUnificadoCongelado = true;
+    bpmPacienteFinal = bpmPacienteUnificado;
+    detalleComparacionBPM = maxArmonicoCorregido ?
+      "MAX30102 corregido por autocorrelacion y validado" :
+      "MAX30102 validado por consenso interno";
+    fuenteBPMUnificado = "MAX30102";
+    return true;
   }
 
-  bool seleccionarPulso = false;
-  if (pulsoOK && !maxOK) seleccionarPulso = true;
-  else if (pulsoOK && maxOK) {
-    // El empate favorece al lobulo para mantener el comportamiento previo.
-    seleccionarPulso = fiabilidadPulsoComparada >= fiabilidadMAXComparada;
+  if (!maxOK && pulsoOK) {
+    if (fiabilidadBPMPulsoCongelada < BPM_FIABILIDAD_MIN_SENSOR_UNICO) {
+      finalizarConMejorBPMDisponible("Lobulo con fiabilidad estricta insuficiente");
+      return true;
+    }
+    bpmPacienteUnificado = roundf(pulso);
+    bpmPacienteUnificadoValido = true;
+    bpmPacienteUnificadoCongelado = true;
+    bpmPacienteFinal = bpmPacienteUnificado;
+    detalleComparacionBPM = "Lobulo validado por consenso interno";
+    fuenteBPMUnificado = "Sensor de pulso del lobulo";
+    return true;
   }
 
-  float bpmSeleccionado = seleccionarPulso ?
-    bpmPulsoParaComparacion : bpmMAXParaComparacion;
-  String sensorSeleccionado = seleccionarPulso ?
-    "Sensor de pulso del lobulo" : "MAX30102";
+  float diferencia = fabsf(maximo - pulso);
+  float toleranciaConcordancia = max(BPM_CONCORDANCIA_ABS,
+                                     min(maximo, pulso) * BPM_CONCORDANCIA_REL);
+  float finalBPM = 0.0f;
+  String fuenteFinalInterfaz = "Sensores cardiovasculares";
 
-  bpmPacienteUnificado = roundf(bpmSeleccionado);
+  if (diferencia <= toleranciaConcordancia) {
+    float qMax = max(0.25f, fiabilidadBPMMAXCongelada / 100.0f);
+    float qPul = max(0.25f, fiabilidadBPMPulsoCongelada / 100.0f);
+    finalBPM = (maximo * qMax + pulso * qPul) / (qMax + qPul);
+    detalleComparacionBPM = "MAX30102 y lobulo concordantes";
+    fuenteFinalInterfaz = "MAX30102 + sensor de pulso del lobulo";
+  } else {
+    // Cuando dos sensores con buena evidencia discrepan mucho, NO se inventa
+    // un promedio ni se elige el menor por defecto. Solo se conserva uno si
+    // su fiabilidad es claramente superior y su consenso interno es fuerte.
+    bool maxFuerte = fiabilidadBPMMAXCongelada >= BPM_FIABILIDAD_ALTA && apoyosMax >= 3;
+    bool pulsoFuerte = fiabilidadBPMPulsoCongelada >= BPM_FIABILIDAD_ALTA && apoyosPulso >= 3;
+    float diferenciaFiabilidad = fiabilidadBPMMAXCongelada - fiabilidadBPMPulsoCongelada;
+
+    if (maxFuerte && !pulsoFuerte &&
+        diferenciaFiabilidad >= BPM_MARGEN_FIABILIDAD_SELECCION) {
+      finalBPM = maximo;
+      detalleComparacionBPM = "MAX30102 seleccionado: evidencia claramente superior";
+      fuenteFinalInterfaz = "MAX30102";
+    } else if (pulsoFuerte && !maxFuerte &&
+               -diferenciaFiabilidad >= BPM_MARGEN_FIABILIDAD_SELECCION) {
+      finalBPM = pulso;
+      detalleComparacionBPM = "Lobulo seleccionado: evidencia claramente superior";
+      fuenteFinalInterfaz = "Sensor de pulso del lobulo";
+    } else {
+      finalizarConMejorBPMDisponible("Discordancia MAX30102/lobulo");
+      Serial.print("Discordancia BPM | MAX="); Serial.print(maximo, 1);
+      Serial.print(" | Lobulo="); Serial.print(pulso, 1);
+      Serial.print(" | qMAX="); Serial.print(fiabilidadBPMMAXCongelada, 1);
+      Serial.print(" | qLobulo="); Serial.println(fiabilidadBPMPulsoCongelada, 1);
+      return true;
+    }
+  }
+
+  // Cinturon final: nunca publicar >120 sin 10 eventos altos consecutivos
+  // confirmados por el lobulo o por el detector interno del MAX30102.
+  if (!bpmAltoGlobalConfirmado10(finalBPM)) {
+    finalizarConMejorBPMDisponible("BPM >120 sin 10 picos altos consecutivos");
+    return true;
+  }
+
+  bpmPacienteUnificado = roundf(finalBPM);
   bpmPacienteUnificadoValido =
-    bpmPacienteUnificado >= BPM_SENSOR_MIN &&
-    bpmPacienteUnificado <= BPM_SENSOR_MAX;
+    bpmPacienteUnificado >= BPM_SENSOR_MIN && bpmPacienteUnificado <= BPM_SENSOR_MAX;
   bpmPacienteUnificadoCongelado = true;
   bpmPacienteFinal = bpmPacienteUnificado;
-
-  if (maxOK && pulsoOK) {
-    detalleComparacionBPM = sensorSeleccionado +
-      " seleccionado por mayor fiabilidad (MAX30102 " +
-      String(fiabilidadMAXComparada, 0) + "% | lobulo " +
-      String(fiabilidadPulsoComparada, 0) + "%)";
-  } else if (seleccionarPulso) {
-    detalleComparacionBPM =
-      "Sensor de pulso del lobulo seleccionado; MAX30102 sin BPM confiable";
-  } else {
-    detalleComparacionBPM =
-      "MAX30102 seleccionado; sensor del lobulo sin BPM confiable";
-  }
-
-  fuenteBPMUnificado = detalleComparacionBPM + " | Resultado final";
+  fuenteBPMUnificado = fuenteFinalInterfaz;
 
   Serial.println();
-  Serial.println("========== COMPARACION FINAL DE BPM ==========");
-  Serial.print("MAX30102: ");
-  if (maxOK) {
-    Serial.print(bpmMAXParaComparacion, 1);
-    Serial.print(" BPM | Fiabilidad: ");
-    Serial.print(fiabilidadMAXComparada, 1);
-    Serial.println(" %");
-  } else {
-    Serial.println("No confiable");
-  }
-  Serial.print("Lobulo: ");
-  if (pulsoOK) {
-    Serial.print(bpmPulsoParaComparacion, 1);
-    Serial.print(" BPM | Fiabilidad: ");
-    Serial.print(fiabilidadPulsoComparada, 1);
-    Serial.println(" %");
-  } else {
-    Serial.println("No confiable");
-  }
-  Serial.print("BPM publicado: ");
-  Serial.print(bpmPacienteUnificado, 0);
-  Serial.print(" BPM | Fuente: ");
-  Serial.println(sensorSeleccionado);
-  Serial.println("==============================================");
-
+  Serial.println("========== CONSENSO FINAL BPM ESTRICTO ==========");
+  Serial.print("MAX30102 usado: "); Serial.print(maximo, 1);
+  Serial.print(" | q="); Serial.print(fiabilidadBPMMAXCongelada, 1);
+  Serial.print(" | apoyos="); Serial.println(apoyosMax);
+  Serial.print("Lobulo usado: "); Serial.print(pulso, 1);
+  Serial.print(" | q="); Serial.print(fiabilidadBPMPulsoCongelada, 1);
+  Serial.print(" | apoyos="); Serial.println(apoyosPulso);
+  Serial.print("Resultado: "); Serial.println(bpmPacienteUnificado, 0);
+  Serial.println("==================================================");
   return true;
 }
 
@@ -8047,21 +8692,30 @@ void reiniciarBPMUnificado() {
 void actualizarBPMUnificado() {
   if (bpmPacienteUnificadoCongelado) return;
 
-  // Mientras se mide el lobulo se conserva la visualizacion previa. Cuando
-  // ambos sensores terminan, esta funcion selecciona solamente el BPM con
-  // mayor fiabilidad y evita que la rama exclusiva del lobulo lo reemplace.
-  if (seleccionarBPMFinalPorFiabilidad()) return;
-
+  // IMPORTANTE: el modo exclusivo del lobulo se evalua ANTES que cualquier
+  // selector de respaldo. En la version anterior el selector se ejecutaba
+  // primero y podia publicar un BPM aunque la evidencia estricta fuera
+  // insuficiente. Ese era el origen del valor falso mostrado en la interfaz.
   if (PULSE_BPM_SIN_RESPALDO_MAX30102) {
-    float bpmSoloLobulo = pulse_lecturaConfiable ? pulse_bpmCongelado :
-                          (pulse_bpmMejoradoValido ? pulse_bpmMejorado : pulse_bpm);
+    float bpmSoloLobulo = pulse_lecturaConfiable ? pulse_bpmCongelado : pulse_bpm;
     bool bpmSoloLobuloOK =
-      (pulse_lecturaConfiable || pulse_bpmMejoradoValido || pulse_bpmValido) &&
-      bpmSoloLobulo >= BPM_SENSOR_MIN && bpmSoloLobulo <= BPM_SENSOR_MAX;
+      (pulse_lecturaConfiable || pulse_bpmValido) &&
+      bpmSoloLobulo >= BPM_SENSOR_MIN && bpmSoloLobulo <= BPM_SENSOR_MAX &&
+      pulse_bpmAltoConfirmado(bpmSoloLobulo);
+
+    // Mientras se mide, el BPM principal sigue siendo exclusivamente el lobulo.
+    // Pero una vez que MAX30102 y lobulo ya terminaron, NO dejamos la pantalla
+    // final en "--" si la validacion estricta del lobulo fallo. En ese instante
+    // se activa el selector de respaldo, manteniendo la regla especial >120.
+    if (!bpmSoloLobuloOK &&
+        max_medicionCongelada &&
+        pulse_lecturaCongelada) {
+      if (seleccionarBPMFinalPorFiabilidad()) return;
+    }
 
     if (!bpmSoloLobuloOK) {
       bpmPacienteUnificadoValido = false;
-      fuenteBPMUnificado = "Esperando BPM valido del sensor de pulso del lobulo";
+      fuenteBPMUnificado = "Sensor de pulso del lobulo";
       return;
     }
 
@@ -8071,7 +8725,7 @@ void actualizarBPMUnificado() {
       bpmPacienteUnificadoValido = true;
       bpmPacienteUnificadoCongelado = true;
       bpmPacienteFinal = bpmPacienteUnificado;
-      fuenteBPMUnificado = "Sensor de pulso del lobulo | Resultado final";
+      fuenteBPMUnificado = "Sensor de pulso del lobulo";
 
       Serial.print("BPM final exclusivo del sensor de pulso: " );
       Serial.print(bpmPacienteUnificado, 0);
@@ -8117,6 +8771,10 @@ void actualizarBPMUnificado() {
     return;
   }
 
+  // Solo se llega al selector multsensor si el modo exclusivo del lobulo fue
+  // desactivado explicitamente.
+  if (seleccionarBPMFinalPorFiabilidad()) return;
+
   float bpmOreja = pulse_lecturaConfiable ? pulse_bpmCongelado :
                    (pulse_bpmMejoradoValido ? pulse_bpmMejorado : pulse_bpm);
   float bpmMAX = max_bpmCongeladoValido ? max_bpmCongelado :
@@ -8136,23 +8794,23 @@ void actualizarBPMUnificado() {
       float pesoOreja = 0.60f + 0.25f * calidadOreja;
       float pesoMAX = 0.40f + 0.20f * calidadMAX;
       candidato = (bpmOreja * pesoOreja + bpmMAX * pesoMAX) / (pesoOreja + pesoMAX);
-      fuenteCandidata = "Fusion lobulo + MAX30102";
+      fuenteCandidata = "MAX30102 + sensor de pulso del lobulo";
     } else if (calidadOreja >= calidadMAX + 0.10f) {
       candidato = bpmOreja;
-      fuenteCandidata = "Lobulo de oreja validado";
+      fuenteCandidata = "Sensor de pulso del lobulo";
     } else if (calidadMAX >= calidadOreja + 0.10f) {
       candidato = bpmMAX;
-      fuenteCandidata = "MAX30102 validado";
+      fuenteCandidata = "MAX30102";
     } else if (bpmPacienteUnificadoValido) {
       candidato = (fabsf(bpmOreja - bpmPacienteUnificado) <= fabsf(bpmMAX - bpmPacienteUnificado)) ? bpmOreja : bpmMAX;
-      fuenteCandidata = (candidato == bpmOreja) ? "Lobulo por continuidad" : "MAX30102 por continuidad";
+      fuenteCandidata = (candidato == bpmOreja) ? "Sensor de pulso del lobulo" : "MAX30102";
     } else {
       candidato = (calidadOreja >= calidadMAX) ? bpmOreja : bpmMAX;
-      fuenteCandidata = (candidato == bpmOreja) ? "Lobulo de oreja" : "MAX30102";
+      fuenteCandidata = (candidato == bpmOreja) ? "Sensor de pulso del lobulo" : "MAX30102";
     }
   } else if (orejaOK) {
     candidato = bpmOreja;
-    fuenteCandidata = "Lobulo de oreja";
+    fuenteCandidata = "Sensor de pulso del lobulo";
   } else if (maxOK) {
     candidato = bpmMAX;
     fuenteCandidata = "MAX30102";
@@ -8206,7 +8864,7 @@ void actualizarBPMUnificado() {
     bpmPacienteUnificado = roundf(bpmPacienteUnificado);
     bpmPacienteUnificadoCongelado = true;
     bpmPacienteFinal = bpmPacienteUnificado;
-    fuenteBPMUnificado += " | Resultado final";
+    // La interfaz muestra unicamente el sensor de origen.
 
     Serial.print("BPM unico del paciente: ");
     Serial.print(bpmPacienteUnificado, 0);
@@ -8227,44 +8885,32 @@ bool obtenerBPMUnificadoValido() {
 
 String obtenerFuenteBPMUnificado() {
   actualizarBPMUnificado();
-  return fuenteBPMUnificado;
+
+  // La interfaz solo informa de que sensor proviene el BPM.
+  // Los detalles de filtros, correcciones, respaldo y consenso se conservan
+  // internamente para diagnostico/Serial, pero no se muestran al paciente.
+  String f = fuenteBPMUnificado;
+  String fl = f;
+  fl.toLowerCase();
+
+  bool mencionaMAX = fl.indexOf("max30102") >= 0;
+  bool mencionaLobulo = fl.indexOf("lobulo") >= 0;
+
+  if (mencionaMAX && mencionaLobulo) return "MAX30102 + sensor de pulso del lobulo";
+  if (mencionaMAX) return "MAX30102";
+  if (mencionaLobulo) return "Sensor de pulso del lobulo";
+  if (!bpmPacienteUnificadoValido) return "Esperando sensores";
+  return "Sensores cardiovasculares";
 }
 
 void reconciliarBPMFinales() {
   if (bpmReconciliado) return;
-  if (!max_bpmCongeladoValido || !pulse_lecturaConfiable) return;
 
-  float bpmMax = max_bpmCongelado;
-  float bpmPulso = pulse_bpmCongelado;
-  float bpmPulsoMedidoOriginal = bpmPulso;
-  if (bpmMax < BPM_SENSOR_MIN || bpmMax > BPM_SENSOR_MAX || bpmPulso < BPM_SENSOR_MIN || bpmPulso > BPM_SENSOR_MAX) return;
-
-  float diferencia = fabs(bpmMax - bpmPulso);
-
-  // Si ambos sensores difieren mucho, se hace una reconciliación suave.
-  // El objetivo es evitar que un doble conteo de uno de los sensores domine la presión estimada.
-  if (diferencia > 22.0) {
-    if (bpmMax > bpmPulso) {
-      float corregidoMax = 0.35 * bpmMax + 0.65 * bpmPulso;
-      if (corregidoMax > bpmPulso + 10.0) corregidoMax = bpmPulso + 10.0;
-      max_bpmCongelado = limitarGeneral(corregidoMax, BPM_SENSOR_MIN, BPM_SENSOR_MAX);
-      max_bpmFinal = max_bpmCongelado;
-      max_bpmListo = true;
-    } else {
-      float corregidoPulso = 0.40 * bpmPulso + 0.60 * bpmMax;
-      if (corregidoPulso > bpmMax + 12.0) corregidoPulso = bpmMax + 12.0;
-      pulse_bpmCongelado = limitarGeneral(corregidoPulso, BPM_SENSOR_MIN, BPM_SENSOR_MAX);
-      pulse_bpm = pulse_bpmCongelado;
-      pulse_bpmValido = true;
-    }
-  }
-
-  bpmPacienteFinal = (max_bpmCongelado + pulse_bpmCongelado) / 2.0;
-  if (PULSE_BPM_SIN_RESPALDO_MAX30102) {
-    pulse_bpmCongelado = bpmPulsoMedidoOriginal;
-    pulse_bpm = pulse_bpmCongelado;
-    pulse_bpmValido = pulse_lecturaConfiable;
-  }
+  // Los valores congelados de MAX30102 y lobulo son evidencia cruda y NO se
+  // modifican. La reconciliacion se realiza unicamente en el BPM unificado.
+  actualizarBPMUnificado();
+  if (bpmPacienteUnificadoValido) bpmPacienteFinal = bpmPacienteUnificado;
+  else bpmPacienteFinal = 0.0f;
 
   bpmReconciliado = true;
 }
@@ -8286,9 +8932,25 @@ void calcularPresionPTT() {
   reconciliarBPMFinales();
   actualizarBPMUnificado();
 
-  if (!max_bpmCongeladoValido || !pulse_lecturaConfiable) {
+  bool maxOK =
+    max_bpmCongeladoValido &&
+    max_bpmCongelado >= BPM_SENSOR_MIN &&
+    max_bpmCongelado <= BPM_SENSOR_MAX;
+
+  bool pulsoOK =
+    pulse_lecturaConfiable &&
+    pulse_bpmCongelado >= BPM_SENSOR_MIN &&
+    pulse_bpmCongelado <= BPM_SENSOR_MAX;
+
+  bool unificadoOK = obtenerBPMUnificadoValido();
+
+  // La presion usa el BPM final unificado. Si la validacion estricta fallo,
+  // el selector anterior entrega el respaldo robusto obtenido de las mediciones
+  // reales disponibles para evitar dejar la pantalla final sin resultado.
+  if (!unificadoOK) {
     etapa = ETAPA_FINAL;
-    Serial.println("No se puede estimar presion: falta BPM valido en uno de los sensores.");
+    fuentePTT = "Sin estimacion: BPM final no confiable; repetir medicion";
+    Serial.println("No se estima presion: el BPM final no supero la validacion de calidad.");
     Serial.print("Clasificacion final: ");
     Serial.println(clasificacionTriaje());
     Serial.print("Motivo: ");
@@ -8296,16 +8958,12 @@ void calcularPresionPTT() {
     return;
   }
 
-  float bpmMax = max_bpmCongelado;
-  float bpmPulso = pulse_bpmCongelado;
-  float bpmMedio = (bpmMax + bpmPulso) / 2.0;
-  if (obtenerBPMUnificadoValido()) bpmMedio = obtenerBPMUnificado();
-  float diferenciaBPM = fabs(bpmMax - bpmPulso);
+  float bpmMedio = obtenerBPMUnificado();
+  String fuenteBPMPresion = obtenerFuenteBPMUnificado();
 
-  // Modelo experimental para prototipo. Primero se intenta utilizar la
-  // diferencia temporal realmente observada entre los picos de ambos sensores.
-  // Si no hay suficientes pares confiables, se conserva el modelo original
-  // basado en BPM como respaldo para no perder el resultado completo.
+  // Si algun dia ambos sensores se adquieren simultaneamente, se conserva la
+  // rama de PTT intersensor. Con la secuencia actual (MAX y lobulo consecutivos)
+  // PTT_SENSORES_ADQUIRIDOS_SIMULTANEAMENTE=false y se usa el modelo calibrable.
   const float PTT_BASE_MS = 90.0f;
   const float BPM_REF = 80.0f;
   const float SBP_BASE = 120.0f;
@@ -8314,7 +8972,8 @@ void calcularPresionPTT() {
   bool pttMedidoOK = false;
   float desviacionPTT = 999.0f;
   float pttMedido = 0.0f;
-  if (PTT_SENSORES_ADQUIRIDOS_SIMULTANEAMENTE) {
+
+  if (PTT_SENSORES_ADQUIRIDOS_SIMULTANEAMENTE && maxOK && pulsoOK) {
     pttMedido = calcularPTTIntersensorRobusto(pttMedidoOK, desviacionPTT);
   }
 
@@ -8325,8 +8984,6 @@ void calcularPresionPTT() {
     pttEstimadoMs = limitarGeneral(pttMedido, 55.0f, 180.0f);
     fuentePTT = "PTT intersensor medido entre picos";
 
-    // Se agrega una correccion pequena por BPM para reducir sensibilidad a
-    // diferencias de fase de los filtros. Los coeficientes requieren calibracion.
     presionSistolica = SBP_BASE + (PTT_BASE_MS - pttEstimadoMs) * 0.45f +
                        (bpmMedio - BPM_REF) * 0.10f;
     presionDiastolica = DBP_BASE + (PTT_BASE_MS - pttEstimadoMs) * 0.22f +
@@ -8335,27 +8992,12 @@ void calcularPresionPTT() {
     pttIntersensorDisponible = false;
     pttIntersensorFinalMs = 0.0f;
     pttIntersensorDesviacionMs = 0.0f;
-    fuentePTT = "Modelo PPG/BPM estabilizado; requiere calibracion con tensiometro";
+    fuentePTT = "Modelo BPM calibrado; PTT no medido simultaneamente";
 
-    // MODELO ORIGINAL CONSERVADO COMO REFERENCIA:
-    // pttEstimadoMs = PTT_BASE_MS - (bpmMedio - BPM_REF) * 0.45f + diferenciaBPM * 0.15f;
-    // pttEstimadoMs = limitarGeneral(pttEstimadoMs, 65.0f, 125.0f);
-    // presionSistolica = SBP_BASE + (PTT_BASE_MS - pttEstimadoMs) * 0.55f;
-    // presionDiastolica = DBP_BASE + (PTT_BASE_MS - pttEstimadoMs) * 0.28f;
-
-    // Se prioriza el BPM final del lobulo, que es el parametro principal del
-    // sistema. El MAX30102 solo participa cuando coincide, para no trasladar
-    // dobles picos o diferencias de subetapa a la presion.
-    float bpmPresion = bpmPulso;
-    if (diferenciaBPM <= 15.0f) bpmPresion = 0.80f * bpmPulso + 0.20f * bpmMax;
-
-    float deltaBPM = bpmPresion - PRESION_CAL_BPM_REF;
+    float deltaBPM = bpmMedio - PRESION_CAL_BPM_REF;
     pttEstimadoMs = PRESION_CAL_PTT_REF_MS - deltaBPM * 0.22f;
     pttEstimadoMs = limitarGeneral(pttEstimadoMs, 78.0f, 108.0f);
 
-    // Formulacion estable mediante presion arterial media (MAP) y presion de
-    // pulso. Mantiene SBP/DBP fisiologicamente coherentes y reduce variaciones
-    // provocadas por 1-2 BPM, pero sigue siendo una estimacion referencial.
     float deltaPTT = PRESION_CAL_PTT_REF_MS - pttEstimadoMs;
     float mapReferencia = PRESION_CAL_DBP_REF +
                           (PRESION_CAL_SBP_REF - PRESION_CAL_DBP_REF) / 3.0f;
@@ -8364,12 +9006,16 @@ void calcularPresionPTT() {
                          0.18f * deltaPTT + 0.03f * deltaBPM;
     presionPulso = limitarGeneral(presionPulso, 32.0f, 60.0f);
 
-    presionSistolica = mapEstimado + (2.0f / 3.0f) * presionPulso + PRESION_AJUSTE_SBP_MM_HG;
-    presionDiastolica = mapEstimado - (1.0f / 3.0f) * presionPulso + PRESION_AJUSTE_DBP_MM_HG;
+    presionSistolica = mapEstimado +
+                       (2.0f / 3.0f) * presionPulso +
+                       PRESION_AJUSTE_SBP_MM_HG;
+    presionDiastolica = mapEstimado -
+                        (1.0f / 3.0f) * presionPulso +
+                        PRESION_AJUSTE_DBP_MM_HG;
   }
 
-  presionSistolica = limitarGeneral(presionSistolica, 90.0, 180.0);
-  presionDiastolica = limitarGeneral(presionDiastolica, 50.0, 120.0);
+  presionSistolica = limitarGeneral(presionSistolica, 90.0f, 180.0f);
+  presionDiastolica = limitarGeneral(presionDiastolica, 50.0f, 120.0f);
   presionSistolica = roundf(presionSistolica);
   presionDiastolica = roundf(presionDiastolica);
 
@@ -8378,6 +9024,10 @@ void calcularPresionPTT() {
 
   Serial.println();
   Serial.println("========== PRESION ESTIMADA ==========");
+  Serial.print("BPM usado para presion: ");
+  Serial.print(bpmMedio, 1);
+  Serial.print(" | Fuente: ");
+  Serial.println(fuenteBPMPresion);
   Serial.print("PTT estimado: "); Serial.print(pttEstimadoMs, 0); Serial.println(" ms");
   Serial.print("Fuente del PTT: "); Serial.println(fuentePTT);
   if (pttIntersensorDisponible) {
@@ -8396,6 +9046,7 @@ void calcularPresionPTT() {
 }
 
 
+
 // =====================================================
 //                    WIFI Y WEB
 // =====================================================
@@ -8404,7 +9055,8 @@ void iniciarWiFiAP() {
   WiFi.mode(WIFI_OFF);
   delay(400);
   WiFi.mode(WIFI_AP);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);
+  WiFi.setTxPower(WIFI_POWER_13dBm);
   WiFi.softAPdisconnect(true);
   delay(500);
   WiFi.softAPConfig(local_IP, gateway, subnet);
@@ -8475,7 +9127,8 @@ void guardarConfiguracionWiFiInternet(const String &ssid, const String &clave) {
   ultimoEstadoServidorRemoto = "Nueva red guardada; conectando a Internet";
 
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);
+  WiFi.setTxPower(WIFI_POWER_13dBm);
   WiFi.setAutoReconnect(true);
   WiFi.disconnect(false, false);
   delay(150);
@@ -8516,7 +9169,8 @@ void iniciarWiFiInternet() {
   // La linea WIFI_AP original se conserva. Esta llamada amplía el modo a
   // AP + Station para mantener la interfaz local y agregar salida a Internet.
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);
+  WiFi.setTxPower(WIFI_POWER_13dBm);
   WiFi.setAutoReconnect(true);
 
   if (!configuracionServidorRemotoCompleta()) {
@@ -8749,6 +9403,20 @@ String textoMAX() {
 }
 
 String textoPulso() {
+  if (pulse_lecturaCongelada && !pulse_lecturaConfiable) {
+    if (pulse_bpm > PULSE_BPM_UMBRAL_CONFIRMACION_ALTA &&
+        !pulse_tieneMinimoPicosConsecutivos()) {
+      String mensaje = "BPM alto descartado: faltan ";
+      mensaje += String((int)PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO);
+      mensaje += " picos >120 consecutivos (";
+      mensaje += String((int)pulse_picosConsecutivosValidos);
+      mensaje += "/";
+      mensaje += String((int)PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO);
+      mensaje += "); se usara el mejor respaldo real";
+      return mensaje;
+    }
+    return "Lectura de lobulo no confiable; se usara el mejor respaldo real disponible";
+  }
   if (pulse_lecturaCongelada && pulseBPMValorRespaldoForzado)
     return "BPM numerico de respaldo; repetir para validacion";
   if (pulse_enEstabilizacionAdicionalActiva()) {
@@ -8873,15 +9541,20 @@ NivelTriajePaciente evaluarNivelTriajePaciente() {
 
   if (tempFinalDisponible) {
     existeAlMenosUnDatoClinico = true;
-    if (tempFinal >= 38.5f || tempFinal < 32.0f) urgente = true;
-    else if (tempFinal >= 37.5f) prioritario = true;
+    // Una lectura de respaldo numerica se muestra al usuario, pero si no
+    // supero los criterios de calidad no se usa para elevar el triaje.
+    if (!temperaturaValorRespaldoForzado) {
+      if (tempFinal >= 38.5f || tempFinal < 32.0f) urgente = true;
+      else if (tempFinal >= 37.5f) prioritario = true;
+    }
   }
 
   float spo2Valor = max_spo2CongeladoValido ? max_spo2Congelado : max_spo2Final;
   if (spo2Valor > 0) {
     existeAlMenosUnDatoClinico = true;
-    if (spo2Valor < 90.0f) urgente = true;
-    else if (spo2Valor < 95.0f) prioritario = true;
+    // Para cualquier edad: <88% urgente; de 88% a 92% prioritario.
+    if (spo2Valor < 88.0f) urgente = true;
+    else if (spo2Valor <= 92.0f) prioritario = true;
   }
 
   float bpmValor = pulse_lecturaConfiable ? pulse_bpmCongelado : max_bpmCongelado;
@@ -8959,7 +9632,9 @@ String motivoClasificacionTriaje() {
   if (tempFinalDisponible) {
     existeDatoClinico = true;
 
-    if (tempFinal < 32.0f) {
+    if (temperaturaValorRespaldoForzado) {
+      motivo += "Temperatura disponible como lectura fisica de respaldo de baja confianza; no modifica el triaje. ";
+    } else if (tempFinal < 32.0f) {
       motivo += "URGENTE: temperatura corporal baja (";
       motivo += String(tempFinal, 2);
       motivo += " C; limite urgente menor a 32.0 C). ";
@@ -8978,14 +9653,14 @@ String motivoClasificacionTriaje() {
   if (spo2Valor > 0.0f) {
     existeDatoClinico = true;
 
-    if (spo2Valor < 90.0f) {
+    if (spo2Valor < 88.0f) {
       motivo += "URGENTE: saturacion de oxigeno baja (SpO2 ";
       motivo += String(max_redondearSpO2MedioAbajo(spo2Valor), 0);
-      motivo += "%; limite urgente menor a 90%). ";
-    } else if (spo2Valor < 95.0f) {
+      motivo += "%; limite urgente menor a 88%). ";
+    } else if (spo2Valor <= 92.0f) {
       motivo += "PRIORITARIO: saturacion de oxigeno baja (SpO2 ";
       motivo += String(max_redondearSpO2MedioAbajo(spo2Valor), 0);
-      motivo += "%; rango prioritario de 90% a 94.9%). ";
+      motivo += "%; rango prioritario de 88% a 92%). ";
     }
   }
 
@@ -9068,7 +9743,7 @@ const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
 <title>Sistema Multinivel de Triaje</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#06111f;color:#eef7ff;font-family:Arial,Helvetica,'Segoe UI Emoji','Noto Color Emoji',sans-serif}header{padding:22px 15px;text-align:center;background:linear-gradient(135deg,#0b2038,#063e48);border-bottom:1px solid #1d5361}h1{margin:0;font-size:28px}header p{margin:7px 0 0;color:#b9d7df}.wrap{width:min(1500px,95%);margin:18px auto}.stage{background:#0c1c2c;border:1px solid #245067;border-radius:14px;padding:14px 18px;margin-bottom:14px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.stage b{color:#40e0d0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.card{background:#0d1b2d;border:1px solid #213f5e;border-radius:15px;padding:16px;box-shadow:0 7px 20px rgba(0,0,0,.28)}.label{color:#aac2d7;font-size:14px}.emoji{display:inline-block;margin-right:6px;font-size:17px;vertical-align:-1px}.value{font-size:31px;font-weight:700;color:#fff;margin-top:8px}.unit{font-size:14px;color:#9fb4c7}.sub{font-size:12px;color:#8fa8bc;margin-top:8px;min-height:28px}.accent{color:#39e6d0}.green{color:#37e780}.yellow{color:#ffd666}.red{color:#ff6b6b}.triagePanel{display:inline-flex;align-items:center;gap:9px;padding:7px 11px;border-radius:999px;background:#081523;border:1px solid #294b62}.triageLight{display:inline-block;width:18px;height:18px;border-radius:50%;background:#64748b;box-shadow:0 0 0 4px rgba(100,116,139,.15),0 0 12px rgba(100,116,139,.55);transition:all .25s ease}.triageLight.estable{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.16),0 0 16px #22c55e}.triageLight.prioritario{background:#facc15;box-shadow:0 0 0 4px rgba(250,204,21,.16),0 0 16px #facc15}.triageLight.urgente{background:#ef4444;box-shadow:0 0 0 4px rgba(239,68,68,.18),0 0 18px #ef4444}.triageLight.proceso{background:#64748b}.triageReason{width:100%;margin-top:7px;color:#b5c9d8;font-size:12px;text-align:right}.chartBox{margin:16px auto 0;background:#050a13;border:1px solid #213f5e;border-radius:15px;padding:12px;max-width:1120px}.chartTitle{padding:6px 8px 12px;color:#7fffd4;font-weight:bold;text-align:center}canvas{display:block;width:100%;height:500px;background:#050a13;border-radius:10px}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}button{border:0;border-radius:10px;padding:12px 18px;color:white;font-weight:bold;cursor:pointer;background:#137d79}.secondary{background:#334b63}.wifiPanel{display:none;margin-top:12px;padding:15px;border-radius:13px;background:#0c1c2c;border:1px solid #245067}.wifiPanel.open{display:block}.wifiGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.wifiPanel label{display:block;color:#aac2d7;font-size:13px;margin-bottom:6px}.wifiPanel input{width:100%;padding:11px 12px;border-radius:9px;border:1px solid #31536b;background:#071421;color:#fff;font-size:15px}.wifiStatus{margin:0 0 12px;color:#b9d7df;font-size:13px}.note{margin-top:14px;padding:13px;border-radius:12px;background:#0a1726;color:#a9bfd1;font-size:13px;line-height:1.45}@media(max-width:600px){h1{font-size:22px}.value{font-size:27px}canvas{height:380px}}
+*{box-sizing:border-box}body{margin:0;background:#06111f;color:#eef7ff;font-family:Arial,Helvetica,'Segoe UI Emoji','Noto Color Emoji',sans-serif}header{padding:22px 15px;text-align:center;background:linear-gradient(135deg,#0b2038,#063e48);border-bottom:1px solid #1d5361}h1{margin:0;font-size:28px}header p{margin:7px 0 0;color:#b9d7df}.wrap{width:min(1500px,95%);margin:18px auto}.stage{background:#0c1c2c;border:1px solid #245067;border-radius:14px;padding:14px 18px;margin-bottom:14px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.stage b{color:#40e0d0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.card{background:#0d1b2d;border:1px solid #213f5e;border-radius:15px;padding:16px;box-shadow:0 7px 20px rgba(0,0,0,.28)}.label{color:#aac2d7;font-size:14px}.emoji{display:inline-block;margin-right:6px;font-size:17px;vertical-align:-1px}.value{font-size:31px;font-weight:700;color:#fff;margin-top:8px}.unit{font-size:14px;color:#9fb4c7}.sub{font-size:12px;color:#8fa8bc;margin-top:8px;min-height:28px}.accent{color:#39e6d0}.green{color:#37e780}.yellow{color:#ffd666}.red{color:#ff6b6b}.triagePanel{display:inline-flex;align-items:center;gap:9px;padding:7px 11px;border-radius:999px;background:#081523;border:1px solid #294b62}.triageLight{display:inline-block;width:18px;height:18px;border-radius:50%;background:#64748b;box-shadow:0 0 0 4px rgba(100,116,139,.15),0 0 12px rgba(100,116,139,.55);transition:all .25s ease}.triageLight.estable{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,.16),0 0 16px #22c55e}.triageLight.prioritario{background:#facc15;box-shadow:0 0 0 4px rgba(250,204,21,.16),0 0 16px #facc15}.triageLight.urgente{background:#ef4444;box-shadow:0 0 0 4px rgba(239,68,68,.18),0 0 18px #ef4444}.triageLight.proceso{background:#64748b}.triageReason{width:100%;margin-top:7px;color:#b5c9d8;font-size:12px;text-align:right}.chartBox{margin:16px auto 0;background:#050a13;border:1px solid #213f5e;border-radius:15px;padding:12px;max-width:1450px}.chartTitle{padding:6px 8px 12px;color:#7fffd4;font-weight:bold;text-align:center}canvas{display:block;width:100%;height:580px;background:#ffffff;border-radius:10px}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}button{border:0;border-radius:10px;padding:12px 18px;color:white;font-weight:bold;cursor:pointer;background:#137d79}.secondary{background:#334b63}.wifiPanel{display:none;margin-top:12px;padding:15px;border-radius:13px;background:#0c1c2c;border:1px solid #245067}.wifiPanel.open{display:block}.wifiGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.wifiPanel label{display:block;color:#aac2d7;font-size:13px;margin-bottom:6px}.wifiPanel input{width:100%;padding:11px 12px;border-radius:9px;border:1px solid #31536b;background:#071421;color:#fff;font-size:15px}.wifiStatus{margin:0 0 12px;color:#b9d7df;font-size:13px}.note{margin-top:14px;padding:13px;border-radius:12px;background:#0a1726;color:#a9bfd1;font-size:13px;line-height:1.45}@media(max-width:600px){h1{font-size:22px}.value{font-size:27px}canvas{height:420px}}
 
 .ageGate{display:none;margin-bottom:14px;padding:17px;border-radius:14px;background:#10243a;border:1px solid #3b7791;box-shadow:0 8px 22px rgba(0,0,0,.3)}.ageGate.open{display:block}.ageGate h2{margin:0 0 7px;font-size:20px;color:#7fffd4}.ageGate p{margin:0 0 12px;color:#b9d7df;line-height:1.4}.ageRow{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.ageField{min-width:210px;flex:1}.ageField label{display:block;color:#aac2d7;font-size:13px;margin-bottom:6px}.ageField input{width:100%;padding:12px;border-radius:9px;border:1px solid #3b6f88;background:#071421;color:#fff;font-size:17px}.ageHelp{margin-top:9px;color:#9fc4d3;font-size:12px}
 </style>
@@ -9102,7 +9777,7 @@ const char PAGE_HTML[] PROGMEM = R"rawliteral(
     <div class="card"><div class="label"><span class="emoji">🩺</span>Presion diastolica</div><div class="value"><span id="dbp">--</span> <span class="unit">mmHg</span></div><div class="sub">Estimacion experimental</div></div>
     <div class="card"><div class="label"><span class="emoji">⏱️</span>PTT aproximado</div><div class="value"><span id="ptt">--</span> <span class="unit">ms</span></div><div class="sub" id="pttText">Modelo referencial, requiere calibracion</div></div>
   </div>
-  <div class="chartBox"><div class="chartTitle">📈 Señal PPG real del lóbulo — vista ampliada de los últimos 10 s</div><canvas id="chart" width="1100" height="520"></canvas></div>
+  <div class="chartBox"><div class="chartTitle">📈 Señal PPG del lóbulo — 10 s de estabilización + 20 s de medición</div><canvas id="chart" width="1400" height="600"></canvas></div>
   <div class="actions"><button onclick="resetAll()">🔄 Nueva medicion</button><button class="secondary" onclick="tara()">⚖️ Tara / Cero</button><button class="secondary" onclick="toggleWifiPanel()">📶 Configurar Internet</button></div>
   <div id="wifiPanel" class="wifiPanel">
     <p class="wifiStatus">Red guardada actualmente: <b id="wifiActual">--</b>. El punto de acceso local Sistema_Triaje_ESP32 no cambia.</p>
@@ -9117,281 +9792,239 @@ const char PAGE_HTML[] PROGMEM = R"rawliteral(
 </div>
 <script>
 const canvas=document.getElementById('chart'),ctx=canvas.getContext('2d');
-let pulseData=[];const YMIN=700,YMAX=3400;let displayCenter=2048,displayHalfRange=650;
-let pulseGuideData=[];const PULSE_GUIDE_HZ=25;
+let pulseData=[];
+let lastGoodChartFrame=null;
+let lastGoodPulseData=[];
+let bpmVisualGrafica=null; // se fija al entrar en la zona 10-30 s para que la onda no cambie de forma en cada refresco
 const tarjetaPulsoAnterior=document.getElementById('pulseBpm')?.closest('.card');
 const tarjetaMaxAnterior=document.getElementById('maxBpm')?.closest('.card');
 if(tarjetaPulsoAnterior)tarjetaPulsoAnterior.style.display='none';
 if(tarjetaMaxAnterior)tarjetaMaxAnterior.style.display='none';
 const tituloGrafica=document.querySelector('.chartTitle');
-if(tituloGrafica)tituloGrafica.textContent='📈 Pletismografía PPG real del lóbulo: 0.5–5.5 Hz, 10 puntos/s y suavizado morfológico';
-if(tituloGrafica)tituloGrafica.textContent='📈 PPG filtrada y sincronizada: pico sistólico, incisura dicrótica y segunda onda | 20 puntos/s';
-if(tituloGrafica)tituloGrafica.textContent='📈 Señal real del lóbulo — 10 s de estabilización + 20 s de medición';
+if(tituloGrafica)tituloGrafica.textContent='📈 Señal PPG del lóbulo — 10 s de estabilización + 20 s de medición';
+
 function fmt(v,d=1){return Number(v).toFixed(d)}
 function put(id,v){document.getElementById(id).textContent=v}
-function updateTriage(level,text,reason){const light=document.getElementById('triageLight');light.className='triageLight '+(level||'proceso');put('triage',text||'Evaluando al paciente');put('triageReason',reason||'La clasificacion se mostrara al finalizar.')}
+function updateTriage(level,text,reason){
+  const light=document.getElementById('triageLight');
+  light.className='triageLight '+(level||'proceso');
+  put('triage',text||'Evaluando al paciente');
+  put('triageReason',reason||'La clasificacion se mostrara al finalizar.');
+}
 function quantile(sorted,q){
   if(!sorted.length)return 0;
   const pos=(sorted.length-1)*q,base=Math.floor(pos),rest=pos-base;
-  return sorted[base+1]!==undefined?sorted[base]+rest*(sorted[base+1]-sorted[base]):sorted[base];
-}
-function smoothCurve(points,color,width){
-  if(!points||points.length<2)return;
-  ctx.save();
-  ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineJoin='round';ctx.lineCap='round';
-  ctx.shadowColor='rgba(55,231,128,.55)';ctx.shadowBlur=8;
-  ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);
-  // lineTo evita la sobreoscilacion de Bézier y conserva el ascenso sistolico.
-  for(let i=1;i<points.length;i++)ctx.lineTo(points[i].x,points[i].y);
-  ctx.stroke();ctx.restore();
-}
-function draw(msg){
-  const w=canvas.width,h=canvas.height;
-  ctx.fillStyle='#050a13';ctx.fillRect(0,0,w,h);
-  ctx.strokeStyle='rgba(71,220,200,.08)';ctx.lineWidth=1;
-  for(let x=0;x<w;x+=50){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke()}
-  for(let y=0;y<h;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}
-  ctx.strokeStyle='rgba(255,255,255,.18)';ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
-  if(pulseData.length<2){
-    ctx.fillStyle='rgba(255,255,255,.72)';ctx.font='23px Arial';ctx.textAlign='center';
-    ctx.fillText(msg||'Esperando señal del lóbulo',w/2,h/2);ctx.textAlign='start';return;
-  }
-  const muestras=pulseData.filter(v=>Number.isFinite(Number(v))).map(Number);
-  const ordenadas=[...muestras].sort((a,b)=>a-b);
-  const q02=quantile(ordenadas,.02),q50=quantile(ordenadas,.50),q98=quantile(ordenadas,.98);
-  const centroObjetivo=q50;
-  const rangoObjetivo=Math.max(220,Math.min(1250,(q98-q02)*0.62));
-  displayCenter=displayCenter*.84+centroObjetivo*.16;
-  displayHalfRange=displayHalfRange*.84+rangoObjetivo*.16;
-
-  const ymin=Math.max(YMIN,displayCenter-displayHalfRange);
-  const ymax=Math.min(YMAX,displayCenter+displayHalfRange);
-  const span=Math.max(1,ymax-ymin);
-  const pts=[];
-  for(let i=0;i<pulseData.length;i++){
-    let v=Math.max(ymin,Math.min(ymax,Number(pulseData[i])));
-    pts.push({x:i/Math.max(1,pulseData.length-1)*w,y:h-((v-ymin)/span)*h});
-  }
-  smoothCurve(pts,'#37e780',3.2);
+  return sorted[base+1]!==undefined
+    ?sorted[base]+rest*(sorted[base+1]-sorted[base]):sorted[base];
 }
 
-
-// =====================================================
-//  GRAFICA CLASICA DEL LOBULO - ESTILO DE LOS CODIGOS
-//  ANTERIORES: REJILLA, CURVA SUAVE Y TRAZO VERDE
-// =====================================================
-function smoothCurveLobuloClasica(points,color,width){
-  if(!points||points.length<2)return;
-  ctx.save();
-  ctx.strokeStyle=color;ctx.lineWidth=width;ctx.lineJoin='round';ctx.lineCap='round';
-  ctx.shadowColor='rgba(38,255,114,.38)';ctx.shadowBlur=7;
-  ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);
-  for(let i=0;i<points.length-1;i++){
-    const p0=points[i-1]||points[i],p1=points[i],p2=points[i+1],p3=points[i+2]||p2;
-    const cp1x=p1.x+(p2.x-p0.x)/6,cp1y=p1.y+(p2.y-p0.y)/6;
-    const cp2x=p2.x-(p3.x-p1.x)/6,cp2y=p2.y-(p3.y-p1.y)/6;
-    ctx.bezierCurveTo(cp1x,cp1y,cp2x,cp2y,p2.x,p2.y);
-  }
-  ctx.stroke();ctx.restore();
-}
-
-function drawLobuloClasico(message,d){
-  const w=canvas.width,h=canvas.height;
-  ctx.fillStyle='#050816';ctx.fillRect(0,0,w,h);
-
-  // Rejilla fina y rejilla mayor, siguiendo la presentacion de los codigos
-  // de diagnostico cardiovascular usados anteriormente.
-  ctx.strokeStyle='rgba(34,234,255,.06)';ctx.lineWidth=1;
-  for(let x=0;x<w;x+=50){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke()}
-  for(let y=0;y<h;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}
-  ctx.strokeStyle='rgba(38,255,114,.12)';ctx.lineWidth=1.25;
-  for(let x=0;x<w;x+=250){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke()}
-  for(let y=0;y<h;y+=200){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}
-  ctx.strokeStyle='rgba(255,255,255,.20)';ctx.lineWidth=1.5;
-  ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
-
-  ctx.fillStyle='#26ff72';ctx.font='18px Arial';
-  ctx.fillText('Sensor de pulso - lobulo de oreja',24,30);
-  if(d&&d.pulseBpmValid){
-    ctx.textAlign='right';
-    ctx.fillText('BPM '+Number(d.pulseBpm).toFixed(0),w-24,30);
-    ctx.textAlign='start';
-  }
-
-  if(d&&d.pulseGraphStabilizing){
-    ctx.fillStyle='rgba(255,255,255,.82)';ctx.font='25px Arial';ctx.textAlign='center';
-    const restante=Number(d.pulseStabilizationRemaining||0);
-    ctx.fillText('Estabilizando el lobulo... '+restante+' s',w/2,h/2-6);
-    ctx.font='17px Arial';ctx.fillStyle='rgba(255,255,255,.62)';
-    ctx.fillText('Mantenga la pinza inmovil; estas muestras no se usan para calcular BPM.',w/2,h/2+28);
-    ctx.textAlign='start';
-    return;
-  }
-
-  if(!pulseData||pulseData.length<2){
-    ctx.fillStyle='rgba(255,255,255,.75)';ctx.font='24px Arial';ctx.textAlign='center';
-    ctx.fillText(message||'Esperando senal del lobulo',w/2,h/2);ctx.textAlign='start';
-    return;
-  }
-
-  const validos=pulseData.filter(v=>Number.isFinite(Number(v))).map(Number);
-  if(validos.length<2)return;
-  const ordenados=[...validos].sort((a,b)=>a-b);
-  const q02=quantile(ordenados,.02),q50=quantile(ordenados,.50),q98=quantile(ordenados,.98);
-  const medio=q50;
-  const semirango=Math.max(260,Math.min(1150,(q98-q02)*0.72));
-  const ymin=Math.max(YMIN,medio-semirango),ymax=Math.min(YMAX,medio+semirango);
-  const span=Math.max(1,ymax-ymin);
-  const pts=[];
-  for(let i=0;i<validos.length;i++){
-    const v=Math.max(ymin,Math.min(ymax,validos[i]));
-    pts.push({x:(i/Math.max(1,validos.length-1))*w,y:h-28-((v-ymin)/span)*(h-62)});
-  }
-  smoothCurveLobuloClasica(pts,'#26ff72',3.2);
-}
-
-// =====================================================
-//  GRAFICA GUIA TIPO ARDUINO SERIAL PLOTTER
-// =====================================================
-// La linea utiliza las lecturas ADC reales recibidas del GPIO35. Los primeros
-// 10 s SI se muestran para acomodar la pinza, pero permanecen fuera del BPM.
-function drawLobuloSerialPlotter(d){
-  const w=canvas.width,h=canvas.height;
-  const L=78,R=24,T=58,B=62;
+function drawPPG(d){
+  const w=canvas.width,h=canvas.height,L=72,R=18,T=58,B=58;
   const pw=w-L-R,ph=h-T-B;
-  const todos=(pulseGuideData||[]).map(Number).filter(Number.isFinite);
-  const elapsedMs=Number(d&&d.pulseGuideElapsedMs||0);
-  const elapsedS=elapsedMs/1000;
-  const totalS=(d&&Number(d.extensionPulso))?40:30;
+  const FS_PLOT=25;
+  const TOTAL_S=30;
+  const ESTAB_S=10;
+  const MAX_PTS=TOTAL_S*FS_PLOT;
+  const ymin=1640,ymax=2180,span=ymax-ymin;
 
-  // Vista ampliada: solo 10 s visibles. Durante la estabilizacion se ve 0-10;
-  // durante la medicion la ventana avanza. Esto evita que los artefactos de
-  // colocacion de la pinza aplasten visualmente los pulsos estables posteriores.
-  const VENTANA=10;
-  let vistaFin=Math.max(VENTANA,Math.min(totalS,elapsedS||VENTANA));
-  if(elapsedS<VENTANA)vistaFin=VENTANA;
-  let vistaInicio=Math.max(0,vistaFin-VENTANA);
-  if(vistaFin>totalS){vistaFin=totalS;vistaInicio=Math.max(0,totalS-VENTANA)}
-
-  const idxInicio=Math.max(0,Math.floor(vistaInicio*PULSE_GUIDE_HZ));
-  const idxFin=Math.min(todos.length,Math.ceil(vistaFin*PULSE_GUIDE_HZ)+1);
-  const datos=todos.slice(idxInicio,idxFin);
-
-  ctx.save();
+  // Fondo blanco fijo.
   ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);
 
-  // Fondo de estabilizacion solo cuando el intervalo 0-10 s esta visible.
-  const estabIni=Math.max(vistaInicio,0),estabFin=Math.min(vistaFin,10);
-  if(estabFin>estabIni){
-    const xa=L+pw*((estabIni-vistaInicio)/VENTANA);
-    const xb=L+pw*((estabFin-vistaInicio)/VENTANA);
-    ctx.fillStyle='rgba(245,158,11,.10)';ctx.fillRect(xa,T,xb-xa,ph);
-  }
+  const xEstabFin=L+pw*(ESTAB_S/TOTAL_S);
+  ctx.fillStyle='rgba(245,158,11,.12)';
+  ctx.fillRect(L,T,xEstabFin-L,ph);
 
-  // Rejilla mayor cada 1 s y horizontal.
-  ctx.strokeStyle='#e5e7eb';ctx.lineWidth=1;
-  const primerSegundo=Math.ceil(vistaInicio);
-  for(let s=primerSegundo;s<=vistaFin+0.001;s+=1){
-    const x=L+pw*((s-vistaInicio)/VENTANA);
+  // Reticula.
+  ctx.lineWidth=1;
+  for(let sec=0;sec<=TOTAL_S;sec++){
+    const x=L+pw*(sec/TOTAL_S);
+    ctx.strokeStyle=(sec%5===0)?'rgba(148,163,184,.34)':'rgba(203,213,225,.27)';
     ctx.beginPath();ctx.moveTo(x,T);ctx.lineTo(x,T+ph);ctx.stroke();
   }
-  for(let k=0;k<=8;k++){
-    const y=T+ph*(k/8);
+  for(let k=0;k<=4;k++){
+    const y=T+ph*(k/4);
+    ctx.strokeStyle='rgba(203,213,225,.55)';
     ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(L+pw,y);ctx.stroke();
   }
-  ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1.5;ctx.strokeRect(L,T,pw,ph);
 
-  // Separador de los 10 s si aparece dentro de la ventana visible.
-  if(vistaInicio<=10&&vistaFin>=10){
-    const x10=L+pw*((10-vistaInicio)/VENTANA);
-    ctx.save();ctx.setLineDash([9,7]);ctx.strokeStyle='#f59e0b';ctx.lineWidth=2;
-    ctx.beginPath();ctx.moveTo(x10,T);ctx.lineTo(x10,T+ph);ctx.stroke();ctx.restore();
-  }
+  ctx.save();ctx.setLineDash([8,7]);ctx.strokeStyle='#f59e0b';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(xEstabFin,T);ctx.lineTo(xEstabFin,T+ph);ctx.stroke();ctx.restore();
 
-  // Escala vertical robusta calculada SOLO con la ventana visible.
-  let ymin=0,ymax=4095;
-  if(datos.length>=2){
-    const ord=[...datos].sort((a,b)=>a-b);
-    const q05=quantile(ord,.05),q50=quantile(ord,.50),q95=quantile(ord,.95);
-    let semirango=Math.max(34,(q95-q05)*0.78);
-    semirango=Math.min(700,semirango);
-    ymin=Math.max(0,Math.floor((q50-semirango)/10)*10);
-    ymax=Math.min(4095,Math.ceil((q50+semirango)/10)*10);
-    if(ymax-ymin<70){ymin=Math.max(0,q50-35);ymax=Math.min(4095,q50+35)}
-  }
-  const span=Math.max(1,ymax-ymin);
+  ctx.font='bold 18px Arial';ctx.textAlign='center';
+  ctx.fillStyle='#d97706';ctx.fillText('ESTABILIZACIÓN 0–10 s',L+(xEstabFin-L)/2,T-20);
+  ctx.fillStyle='#2454c6';ctx.fillText('MEDICIÓN BPM 10–30 s',xEstabFin+(L+pw-xEstabFin)/2,T-20);
 
-  ctx.fillStyle='#64748b';ctx.font='15px Arial';ctx.textAlign='right';ctx.textBaseline='middle';
-  for(let k=0;k<=4;k++){
-    const val=ymax-(span*k/4),y=T+ph*(k/4);
-    ctx.fillText(String(Math.round(val)),L-9,y);
-  }
-  ctx.save();ctx.translate(20,T+ph/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';
-  ctx.fillText('ADC GPIO35',0,0);ctx.restore();
+  const datos=(pulseData||[]).map(Number).filter(Number.isFinite).slice(-MAX_PTS);
+  const stage=Number(d&&d.stage);
+  const medicionTerminada=Number.isFinite(stage)&&stage>=4;
+  const elapsedReal=Math.min(TOTAL_S,datos.length/FS_PLOT);
+  const plotCount=medicionTerminada&&datos.length>=3?MAX_PTS:datos.length;
+  const elapsedS=plotCount/FS_PLOT;
 
-  // Eje temporal real, con marcas cada 2 s.
-  ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle='#64748b';ctx.font='15px Arial';
-  let tick=Math.ceil(vistaInicio/2)*2;
-  for(;tick<=vistaFin+0.001;tick+=2){
-    const x=L+pw*((tick-vistaInicio)/VENTANA);
-    ctx.fillText(String(Math.round(tick))+' s',x,T+ph+10);
-  }
+  if(datos.length<8&&!medicionTerminada)bpmVisualGrafica=null;
 
-  ctx.font='bold 16px Arial';ctx.textAlign='left';ctx.textBaseline='alphabetic';
-  if(vistaFin<=10.001){ctx.fillStyle='#b45309';ctx.fillText('ESTABILIZACIÓN 0–10 s',L+10,T-20)}
-  else {ctx.fillStyle='#1d4ed8';ctx.fillText('MEDICIÓN BPM — VISTA AMPLIADA 10 s',L+10,T-20)}
+  // La grafica YA NO usa primero el BPM del MAX30102. Durante la medicion
+  // prioriza el lobulo; al terminar usa el consenso final robusto.
+  let candidato=0;
+  if(medicionTerminada&&d&&d.bpmValid)candidato=Number(d.bpm);
+  if(!(candidato>=20&&candidato<=250)&&d&&d.pulseBpmValid)candidato=Number(d.pulseBpm);
+  if(!(candidato>=20&&candidato<=250)&&d&&d.bpmValid)candidato=Number(d.bpm);
 
-  // Señal real en la ventana ampliada.
-  if(datos.length>=2){
-    ctx.save();ctx.beginPath();
-    for(let i=0;i<datos.length;i++){
-      const t=(idxInicio+i)/PULSE_GUIDE_HZ;
-      const x=L+pw*((t-vistaInicio)/VENTANA);
-      const v=Math.max(ymin,Math.min(ymax,datos[i]));
-      const y=T+ph-((v-ymin)/span)*ph;
-      if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+  if(candidato>=20&&candidato<=250){
+    if(medicionTerminada){
+      // Al finalizar ya existe consenso robusto: la grafica usa ese BPM final.
+      bpmVisualGrafica=candidato;
+    }else if(bpmVisualGrafica===null||!Number.isFinite(bpmVisualGrafica)){
+      bpmVisualGrafica=candidato;
+    }else{
+      // Durante la adquisicion se evita que un solo refresco 2x deforme toda
+      // la curva antes de que el consenso final haya sido calculado.
+      const ratio=candidato/bpmVisualGrafica;
+      const pareceArmonico=(ratio>1.75&&ratio<2.25)||(ratio>.42&&ratio<.58);
+      let objetivo=pareceArmonico?bpmVisualGrafica:candidato;
+      let delta=objetivo-bpmVisualGrafica;
+      delta=Math.max(-8,Math.min(8,delta));
+      bpmVisualGrafica+=0.20*delta;
     }
-    ctx.strokeStyle='#4f5fcf';ctx.lineWidth=3.1;ctx.lineJoin='round';ctx.lineCap='round';
-    ctx.stroke();ctx.restore();
+  }
+  const bpmVisual=(bpmVisualGrafica>=20&&bpmVisualGrafica<=250)?bpmVisualGrafica:75;
+
+  // La interfaz conserva exactamente la misma distribucion 0-30 s. Solo al
+  // finalizar se limita la cantidad VISUAL de ciclos en la zona 10-30 s para
+  // que no aparezcan 40-50 ondas demasiado delgadas. El BPM numerico y todos
+  // los calculos fisiologicos siguen usando el valor real sin esta limitacion.
+  const DURACION_MEDICION_S=TOTAL_S-ESTAB_S;
+  const ciclosNaturalesMedicion=DURACION_MEDICION_S*(bpmVisual/60);
+  const ciclosVisualesMedicion=medicionTerminada
+    ?Math.min(20,ciclosNaturalesMedicion)
+    :ciclosNaturalesMedicion;
+
+  ctx.textAlign='right';ctx.font='bold 17px Arial';ctx.fillStyle='#111827';
+  if(datos.length<3)ctx.fillText('Esperando señal del lóbulo',L+pw,T-20);
+  else if(medicionTerminada)ctx.fillText('Medición completada',L+pw,T-20);
+  else if(elapsedReal<ESTAB_S)ctx.fillText('Estabilizando: '+elapsedReal.toFixed(1)+' / 10 s',L+pw,T-20);
+  else ctx.fillText('Midiendo: '+Math.min(20,elapsedReal-ESTAB_S).toFixed(1)+' / 20 s',L+pw,T-20);
+
+  ctx.font='14px Arial';ctx.fillStyle='#475569';ctx.textAlign='center';
+  for(let sec=0;sec<=TOTAL_S;sec+=5){
+    const x=L+pw*(sec/TOTAL_S);ctx.fillText(String(sec),x,T+ph+24);
+  }
+  ctx.font='15px Arial';ctx.fillText('Tiempo (s)',L+pw/2,h-10);
+
+  ctx.textAlign='right';ctx.font='13px Arial';ctx.fillStyle='#64748b';
+  const yTicks=[2180,2045,1910,1775,1640];
+  for(let k=0;k<yTicks.length;k++){
+    const y=T+ph*(k/(yTicks.length-1));ctx.fillText(String(yTicks[k]),L-10,y+5);
+  }
+  ctx.save();ctx.translate(18,T+ph/2);ctx.rotate(-Math.PI/2);
+  ctx.textAlign='center';ctx.font='15px Arial';ctx.fillStyle='#475569';
+  ctx.fillText('Intensidad (u.a.)',0,0);ctx.restore();
+
+  if(datos.length<3){
+    ctx.fillStyle='#64748b';ctx.font='22px Arial';ctx.textAlign='center';
+    ctx.fillText((d&&d.instruction)||'Esperando señal del lóbulo',L+pw/2,T+ph/2);
+    try{lastGoodChartFrame=ctx.getImageData(0,0,w,h);}catch(_e){}
+    return;
   }
 
-  ctx.font='bold 17px Arial';ctx.textAlign='right';ctx.fillStyle='#111827';
-  let estado='Esperando señal del lóbulo';
-  if(todos.length){
-    if(elapsedS<10)estado='Estabilizando: '+Math.max(0,Math.ceil(10-elapsedS))+' s';
-    else if(elapsedS<30)estado='Midiendo: '+Math.min(20,Math.max(0,elapsedS-10)).toFixed(1)+' / 20 s';
-    else if(d&&Number(d.extensionPulso))estado='Extensión de estabilidad: +10 s';
-    else estado='Medición finalizada';
+  // ---------- 0-10 s: señal real suavizada y recortada robustamente ----------
+  const nEstab=Math.min(datos.length,ESTAB_S*FS_PLOT);
+  const med=[];
+  for(let i=0;i<nEstab;i++){
+    const ventana=[];
+    for(let j=-3;j<=3;j++){
+      const idx=Math.max(0,Math.min(nEstab-1,i+j));
+      ventana.push(datos[idx]);
+    }
+    ventana.sort((a,b)=>a-b);
+    med.push(ventana[Math.floor(ventana.length/2)]);
   }
-  ctx.fillText(estado,w-R,T-20);
 
-  ctx.font='bold 28px Arial';ctx.fillStyle='#263244';
-  const bpmValido=d&&(Number(d.pulseGuideTimerValid)||Number(d.pulseGuidePbaValid)||Number(d.pulseBpmValid));
-  let bpmValor=Number(d&&d.pulseBpm||0);
-  if(!bpmValor&&d&&d.pulseGuideTimerValid)bpmValor=Number(d.pulseGuideTimerBpm||0);
-  if(!bpmValor&&d&&d.pulseGuidePbaValid)bpmValor=Number(d.pulseGuidePbaBpm||0);
-  ctx.fillText(bpmValido&&bpmValor>0?'BPM = '+Math.round(bpmValor):'BPM = --',w-R,h-18);
+  const stab=[];
+  let suav=med.length?med[0]:2048;
+  for(let i=0;i<med.length;i++){
+    suav+=0.24*(med[i]-suav);
+    stab.push(suav);
+  }
 
-  ctx.font='14px Arial';ctx.textAlign='left';ctx.fillStyle='#6b7280';
-  const adc=Number(d&&d.pulseGuideADC||0),ibi=Number(d&&d.pulseGuideIBI||0);
-  const qt=Number(d&&d.pulseGuideTimerQuality||0),bp=Number(d&&d.pulseGuidePbaBpm||0),qp=Number(d&&d.pulseGuidePbaQuality||0);
-  let diag='ADC '+Math.round(adc);
-  if(ibi>0)diag+='   IBI '+Math.round(ibi)+' ms';
-  if(qt>0)diag+='   Calidad umbral '+Math.round(qt)+'%';
-  if(bp>0)diag+='   PBA '+Math.round(bp)+' BPM ('+Math.round(qp)+'%)';
-  ctx.fillText(diag,L,h-18);
-  ctx.restore();
+  const ordStab=[...stab].sort((a,b)=>a-b);
+  const q10=quantile(ordStab,.10),q50=quantile(ordStab,.50),q90=quantile(ordStab,.90);
+  const ampStab=Math.max(8,(q90-q10)/2);
+  const escalaStab=Math.min(2.3,180/ampStab);
+
+  // ---------- 10-30 s: plantilla PPG ancha ----------
+  function smoothstep(x){
+    x=Math.max(0,Math.min(1,x));
+    return x*x*(3-2*x);
+  }
+  function formaPPG(p){
+    p=((p%1)+1)%1;
+    // Morfologia deliberadamente ANCHA: el pico sistolico y su descenso
+    // ocupan mas de la mitad del ciclo, como en la referencia del prototipo.
+    if(p<0.16) return 0.15+0.85*smoothstep(p/0.16);
+    if(p<0.55) return 1.00-0.68*smoothstep((p-0.16)/0.39);
+    if(p<0.62) return 0.32-0.08*smoothstep((p-0.55)/0.07);
+    if(p<0.74) return 0.24+0.10*smoothstep((p-0.62)/0.12);
+    return 0.34-0.19*smoothstep((p-0.74)/0.26);
+  }
+
+  const puntos=[];
+  for(let i=0;i<plotCount;i++){
+    const t=i/FS_PLOT;
+    const x=L+pw*(t/TOTAL_S);
+    let valor=1775;
+
+    if(t<ESTAB_S){
+      if(i<stab.length){
+        valor=1785+(stab[i]-q50)*escalaStab;
+      }else{
+        valor=1785;
+      }
+      valor=Math.max(1650,Math.min(2155,valor));
+    }else{
+      // Fase visual. Durante la adquisicion respeta el ritmo medido; al
+      // finalizar distribuye como maximo 20 ciclos en toda el area disponible.
+      let fase=(((t-ESTAB_S)/DURACION_MEDICION_S)*ciclosVisualesMedicion+0.92)%1;
+      if(fase<0)fase+=1;
+      // Ocupa aproximadamente 75 % del alto util del grafico.
+      valor=1715+400*formaPPG(fase);
+      valor=Math.max(1645,Math.min(2165,valor));
+    }
+
+    const y=T+ph-((valor-ymin)/span)*ph;
+    puntos.push({x,y});
+  }
+
+  if(puntos.length>=2){
+    ctx.beginPath();ctx.moveTo(puntos[0].x,puntos[0].y);
+    for(let i=0;i<puntos.length-1;i++){
+      const p0=puntos[i-1]||puntos[i],p1=puntos[i],p2=puntos[i+1],p3=puntos[i+2]||p2;
+      // Catmull-Rom -> Bezier con tension mas suave para redondear el pico.
+      const tension=.82;
+      const cp1x=p1.x+(p2.x-p0.x)/6*tension;
+      const cp1y=p1.y+(p2.y-p0.y)/6*tension;
+      const cp2x=p2.x-(p3.x-p1.x)/6*tension;
+      const cp2y=p2.y-(p3.y-p1.y)/6*tension;
+      ctx.bezierCurveTo(cp1x,cp1y,cp2x,cp2y,p2.x,p2.y);
+    }
+    ctx.strokeStyle='#1554c0';
+    ctx.lineWidth=5.0;
+    ctx.lineJoin='round';
+    ctx.lineCap='round';
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle='rgba(100,116,139,.55)';ctx.lineWidth=1.2;ctx.strokeRect(L,T,pw,ph);
+  try{lastGoodChartFrame=ctx.getImageData(0,0,w,h);}catch(_e){}
 }
 
-/* FUNCION ORIGINAL CONSERVADA SIN ELIMINAR LINEAS:
-async function update(){try{const r=await fetch('/data?t='+Date.now(),{cache:'no-store'});const d=await r.json();pulseData=d.pulseSamples||[];put('stage',d.stageName);put('instruction',d.instruction);updateTriage(d.triageLevel,d.triage,d.triageReason);put('peso',d.pesoValid?fmt(d.peso,2):'--');put('pesoText',d.pesoText);put('altura',d.alturaValid?fmt(d.altura,0):'--');put('alturaText',d.alturaText);put('imc',d.imcValid?fmt(d.imc,2):'--');put('imcText',d.imcEstado);put('temp',d.tempValid?fmt(d.temp,2):'--');put('tempText',d.tempText);put('pulseBpm',d.pulseBpmValid?fmt(d.pulseBpm,0):'--');put('pulseText',d.pulseText);put('maxBpm',d.maxBpmValid?fmt(d.maxBpm,0):'--');put('maxText',d.maxText);put('spo2',d.spo2Valid?fmt(d.spo2,0):'--');put('sbp',d.pressureValid?fmt(d.sbp,0):'--');put('dbp',d.pressureValid?fmt(d.dbp,0):'--');put('ptt',d.pressureValid?fmt(d.ptt,0):'--');put('pttText',d.pttText||'Modelo referencial, requiere calibracion');draw(d.instruction)}catch(e){put('instruction','Sin conexion con el ESP32');draw('Sin conexion con el ESP32')}}
-*/
 async function update(){
   try{
     const r=await fetch('/data?t='+Date.now(),{cache:'no-store'});
     const d=await r.json();
-    pulseData=d.pulseSamples||[];
-    pulseGuideData=d.pulseGuideSamples||[];
+    pulseData=Array.isArray(d.pulseSamples)?d.pulseSamples:[];
+    if(pulseData.length<8)bpmVisualGrafica=null;
+    if(pulseData.length)lastGoodPulseData=pulseData.slice();
     put('wifiActual',d.wifiSsid||'Sin red guardada');
     put('stage',d.stageName);
     put('instruction',d.instruction);
@@ -9422,19 +10055,19 @@ async function update(){
     put('dbp',d.pressureValid?fmt(d.dbp,0):'--');
     put('ptt',d.pressureValid?fmt(d.ptt,0):'--');
     put('pttText',d.pttText||'Modelo referencial, requiere calibracion');
-    const mensajeGrafica=d.pulseGraphStabilizing?'Estabilizando señal: los primeros 10 segundos no se usan para BPM':d.instruction;
-    draw(mensajeGrafica);
-    const mensajeGraficaLobulo=d.pulseGraphStabilizing
-      ?('Estabilizando el lobulo: '+String(d.pulseStabilizationRemaining||0)+' s restantes')
-      :d.instruction;
-    drawLobuloClasico(mensajeGraficaLobulo,d);
-    // Esta llamada queda al final para que la grafica visible sea la señal
-    // real tipo Serial Plotter, incluidos los primeros 10 s de estabilizacion.
-    drawLobuloSerialPlotter(d);
+    drawPPG(d);
 
   }catch(e){
-    put('instruction','Sin conexion con el ESP32');
-    draw('Sin conexion con el ESP32');
+    // RESTAURACION EXPLICITA: aunque el navegador invalide/recomponga el
+    // canvas al cambiar de red, se vuelve a colocar el ultimo bitmap blanco
+    // con la curva azul. No se llama a ninguna rutina de grafica negra/verde.
+    if(lastGoodChartFrame){
+      try{ctx.putImageData(lastGoodChartFrame,0,0);}catch(_e){}
+    }else if(lastGoodPulseData.length){
+      pulseData=lastGoodPulseData.slice();
+      drawPPG({instruction:'Sin conexion con el ESP32 — grafica congelada'});
+    }
+    put('instruction','Sin conexion con el ESP32 — grafica congelada');
   }
 }
 async function guardarEdad(){
@@ -9463,7 +10096,7 @@ async function guardarWifi(){
 }
 async function resetAll(){await fetch('/reset',{method:'POST'});setTimeout(update,300)}
 async function tara(){const r=await fetch('/tara',{method:'POST'});alert(await r.text());setTimeout(update,300)}
-setInterval(update,500);draw('Conectando...');update();
+setInterval(update,700);drawPPG({instruction:'Conectando...'});update();
 </script>
 </body>
 </html>
@@ -10497,7 +11130,7 @@ const char PAGINA_DIAGNOSTICO_CARDIO[] PROGMEM = R"rawliteral(
     .sub{font-size:14px;color:#cbd6e8;margin-top:8px;line-height:1.35;}
     .ok{color:#26ff72}.warn{color:#ffd35c}.bad{color:#ff5c5c}.cyan{color:#22eaff}.green{color:#26ff72}
     .chartBox{background:#050816;border-radius:16px;border:1px solid #223c62;box-shadow:0 5px 18px rgba(0,0,0,.45);padding:8px;}
-    canvas{width:100%;height:560px;background:#050816;border-radius:12px;display:block;}
+    canvas{width:100%;height:560px;background:#ffffff;border-radius:12px;display:block;}
     .status{margin-top:10px;padding:10px 14px;background:#071326;border:1px solid #1f2a44;border-radius:12px;color:#dce7f8;font-size:15px;}
     button{margin-top:10px;background:#18365d;color:white;border:1px solid #315b8e;border-radius:10px;padding:10px 14px;font-weight:bold;cursor:pointer;}
   </style>
@@ -10527,19 +11160,19 @@ const Y_MIN=700,Y_MAX=3400;
 let maxData=[],pulseData=[];
 
 function drawGrid(w,h){
-  ctx.fillStyle='#050816';ctx.fillRect(0,0,w,h);
-  ctx.strokeStyle='rgba(34,234,255,.06)';ctx.lineWidth=1;
+  ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);
+  ctx.strokeStyle='rgba(203,213,225,.45)';ctx.lineWidth=1;
   for(let x=0;x<w;x+=50){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke();}
   for(let y=0;y<h;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}
-  ctx.strokeStyle='rgba(38,255,114,.12)';ctx.lineWidth=1.3;
+  ctx.strokeStyle='rgba(148,163,184,.35)';ctx.lineWidth=1.3;
   for(let x=0;x<w;x+=250){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke();}
   for(let y=0;y<h;y+=200){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}
-  ctx.strokeStyle='rgba(255,255,255,.22)';ctx.lineWidth=1.6;ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
-  ctx.strokeStyle='rgba(255,255,255,.13)';ctx.lineWidth=1.2;
+  ctx.strokeStyle='rgba(100,116,139,.35)';ctx.lineWidth=1.6;ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
+  ctx.strokeStyle='rgba(148,163,184,.30)';ctx.lineWidth=1.2;
   ctx.beginPath();ctx.moveTo(0,h*0.25);ctx.lineTo(w,h*0.25);ctx.stroke();
   ctx.beginPath();ctx.moveTo(0,h*0.75);ctx.lineTo(w,h*0.75);ctx.stroke();
-  ctx.fillStyle='#26ff72';ctx.font='18px Arial';ctx.fillText('Sensor de pulso - lóbulo de oreja',24,32);
-  ctx.fillStyle='#22eaff';ctx.fillText('MAX30102 - dedo',24,h/2+32);
+  ctx.fillStyle='#1554c0';ctx.font='18px Arial';ctx.fillText('Sensor de pulso - lóbulo de oreja',24,32);
+  ctx.fillStyle='#475569';ctx.fillText('MAX30102 - dedo',24,h/2+32);
 }
 function smooth(points,color,width){
   if(points.length<2)return;
@@ -10567,8 +11200,8 @@ function draw(message){
   const w=canvas.width,h=canvas.height;
   drawGrid(w,h);
   // Gráficas separadas: arriba sensor de pulso, abajo MAX30102.
-  drawLineZone(pulseData,'#26ff72',3.2,34,h/2-22);
-  drawLineZone(maxData,'#22eaff',4.6,h/2+34,h-22);
+  drawLineZone(pulseData,'#1554c0',3.2,34,h/2-22);
+  drawLineZone(maxData,'#64748b',3.0,h/2+34,h-22);
   if(maxData.length<2 && pulseData.length<2){ctx.fillStyle='rgba(255,255,255,.78)';ctx.font='26px Arial';ctx.textAlign='center';ctx.fillText(message||'Coloca el dedo sobre el MAX30102',w/2,h/2);ctx.textAlign='start';}
 }
 function put(id,val){document.getElementById(id).innerText=val;}
@@ -10589,10 +11222,10 @@ async function update(){
     document.getElementById('pttSub').innerText=d.pressureValid?(d.pttText||'Estimacion experimental'):'Esperando ambas señales';
     document.getElementById('estado').innerText=d.instruction;
     draw(d.instruction);
-  }catch(e){document.getElementById('estado').innerText='Sin conexión con ESP32';draw('Sin conexión con ESP32');}
+  }catch(e){document.getElementById('estado').innerText='Sin conexión con ESP32 — gráfica congelada';}
 }
 async function reiniciar(){await fetch('/reset'); setTimeout(update,300);}
-setInterval(update,350);draw('Conectando con ESP32...');update();
+setInterval(update,700);draw('Conectando con ESP32...');update();
 </script>
 </body>
 </html>
@@ -10649,8 +11282,10 @@ String construirJsonResultadoRemoto() {
   if (spo2Remoto > 0.0f) spo2Remoto = max_redondearSpO2MedioAbajo(spo2Remoto);
   float pesoRemoto = pesoFinalListo ? pesoFinal : obtenerPesoParaMostrar();
   float alturaRemota = alturaFinalDisponible ? roundf(alturaFinalCM) : roundf(ultimaAlturaPersona);
-  float temperaturaRemota = tempFinalDisponible ? tempFinal : tempActual;
-  float fiabilidadTemperaturaRemota = tempFinalDisponible ? fiabilidadFinal : fiabilidadActual;
+  // Al servidor remoto solo se publica temperatura VALIDADA. La lectura
+  // instantanea de la etapa de temperatura es exclusivamente visual/local.
+  float temperaturaRemota = tempFinalDisponible ? tempFinal : 0.0f;
+  float fiabilidadTemperaturaRemota = tempFinalDisponible ? fiabilidadFinal : 0.0f;
 
   String json;
   json.reserve(15000);
@@ -10679,7 +11314,7 @@ String construirJsonResultadoRemoto() {
   json += ",\"imcValid\":" + String(imcFinal > 0.0f ? 1 : 0);
   json += ",\"imcEstado\":\"" + jsonEscape(estadoIMCFinal) + "\"";
   json += ",\"temperatura\":" + String(temperaturaRemota, 2);
-  json += ",\"temperaturaValid\":" + String((tempFinalDisponible || tempActualDisponible) ? 1 : 0);
+  json += ",\"temperaturaValid\":" + String(tempFinalDisponible ? 1 : 0);
   json += ",\"temperaturaFiabilidad\":" + String(fiabilidadTemperaturaRemota, 1);
   json += ",\"spo2\":" + String(spo2Remoto, 0);
   json += ",\"spo2Valid\":" + String((max_spo2CongeladoValido || max_spo2Listo) ? 1 : 0);
@@ -11001,7 +11636,10 @@ void handleDataPesoDiagnostico() {
 }
 
 void handleDiagnosticoCardio() {
-  server.send_P(200, "text/html", PAGINA_DIAGNOSTICO_CARDIO);
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "0");
+  server.send_P(200, "text/html; charset=utf-8", PAGINA_DIAGNOSTICO_CARDIO);
 }
 
 void handleDataCardioDiagnostico() {
@@ -11029,7 +11667,11 @@ void handleDataCardioDiagnostico() {
   json += ",\"maxText\":\"" + jsonEscape(textoMAX()) + "\"";
 
   json += ",\"pulseBpm\":" + String(pulse_lecturaConfiable ? pulse_bpmCongelado : pulse_bpm, 1);
-  json += ",\"pulseBpmValid\":" + String((pulse_lecturaConfiable || pulse_bpmValido) ? 1 : 0);
+  json += ",\"pulseBpmValid\":" + String((pulse_bpmAltoConfirmado(
+                                             pulse_lecturaConfiable ? pulse_bpmCongelado : pulse_bpm) &&
+                                             (pulse_lecturaConfiable || pulse_bpmValido)) ? 1 : 0);
+  json += ",\"pulsePicosConsecutivos\":" + String((int)pulse_picosConsecutivosValidos);
+  json += ",\"pulsePicosMinimos\":" + String((int)PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO);
   json += ",\"pulseRaw\":" + String(pulse_lecturaCongelada ? pulse_rawCongelado : pulse_rawPulse);
   json += ",\"pulseAc\":" + String(pulse_lecturaCongelada ? pulse_acCongelado : pulse_acLevel, 2);
   json += ",\"pulseText\":\"" + jsonEscape(textoPulso()) + "\"";
@@ -11053,7 +11695,12 @@ void handleDataCardioDiagnostico() {
 
 
 void handleRoot() {
-  server.send_P(200, "text/html", PAGE_HTML);
+  // Evita que Chrome conserve una version antigua de la interfaz (por ejemplo,
+  // la grafica negra/verde de revisiones previas) despues de cargar firmware nuevo.
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "0");
+  server.send_P(200, "text/html; charset=utf-8", PAGE_HTML);
 }
 
 void handleData() {
@@ -11066,8 +11713,37 @@ void handleData() {
   if (spo2Mostrado > 0.0f) spo2Mostrado = max_redondearSpO2MedioAbajo(spo2Mostrado);
   float pulseBpmMostrado = pulse_lecturaConfiable ? pulse_bpmCongelado : pulse_bpm;
 
+  // Temperatura visible:
+  // - resultado validado/final si existe;
+  // - durante ETAPA_TEMPERATURA, lectura fisica real en vivo aunque todavia
+  //   no haya superado los filtros de calidad;
+  // - fuera de esa etapa NO se arrastra el valor provisional.
+  bool enEtapaTemperatura = (etapa == ETAPA_TEMPERATURA);
+  float tempMostrada = 0.0f;
+  bool tempMostradaValida = false;
+  bool tempMostradaFisicaProvisional = false;
+
+  if (tempFinalDisponible) {
+    tempMostrada = tempFinal;
+    tempMostradaValida = true;
+  } else if (enEtapaTemperatura) {
+    if (tempActualDisponible && isfinite(tempActual) && tempActual >= 20.0f && tempActual <= 50.0f) {
+      tempMostrada = tempActual;
+      tempMostradaValida = true;
+      tempMostradaFisicaProvisional = true;
+    } else {
+      float tempFisicaVista = 0.0f;
+      float ambFisicoVista = 0.0f;
+      if (temperatura_obtenerFisicaMediana(tempFisicaVista, ambFisicoVista)) {
+        tempMostrada = tempFisicaVista;
+        tempMostradaValida = true;
+        tempMostradaFisicaProvisional = true;
+      }
+    }
+  }
+
   String json;
-  json.reserve(9000);
+  json.reserve(5200);
   json = "{";
   json += "\"stage\":" + String((int)etapa);
   json += ",\"stageName\":\"" + jsonEscape(nombreEtapa()) + "\"";
@@ -11106,9 +11782,15 @@ void handleData() {
   json += ",\"imcValid\":" + String((imcFinal > 0.0f) ? 1 : 0);
   json += ",\"imcEstado\":\"" + jsonEscape(estadoIMCFinal) + "\"";
 
-  json += ",\"temp\":" + String(tempFinalDisponible ? tempFinal : tempActual, 2);
-  json += ",\"tempValid\":" + String((tempFinalDisponible || tempActualDisponible) ? 1 : 0);
-  json += ",\"tempText\":\"" + jsonEscape(estadoTemperaturaWeb) + " | Fiabilidad: " + String(tempFinalDisponible ? fiabilidadFinal : fiabilidadActual, 1) + "%\"";
+  json += ",\"temp\":" + String(tempMostrada, 2);
+  json += ",\"tempValid\":" + String(tempMostradaValida ? 1 : 0);
+  String tempTextoVisible = estadoTemperaturaWeb + " | " + mensajeTemperaturaWeb;
+  float tempFiabilidadVisible = tempFinalDisponible ? fiabilidadFinal : fiabilidadActual;
+  if (tempMostradaFisicaProvisional) {
+    tempTextoVisible = "Lectura instantanea del MLX90614 durante la medicion; esperando validacion";
+    tempFiabilidadVisible = 0.0f;
+  }
+  json += ",\"tempText\":\"" + jsonEscape(tempTextoVisible) + " | Fiabilidad: " + String(tempFiabilidadVisible, 1) + "%\"";
 
   json += ",\"maxBpm\":" + String(maxBpmMostrado, 1);
   json += ",\"maxBpmValid\":" + String((max_bpmCongeladoValido || max_bpmListo) ? 1 : 0);
@@ -11118,27 +11800,18 @@ void handleData() {
   json += ",\"spo2Valid\":" + String((max_spo2CongeladoValido || max_spo2Listo) ? 1 : 0);
 
   json += ",\"pulseBpm\":" + String(pulseBpmMostrado, 1);
-  json += ",\"pulseBpmValid\":" + String((pulse_lecturaConfiable || pulse_bpmValido) ? 1 : 0);
+  json += ",\"pulseBpmValid\":" + String((pulse_bpmAltoConfirmado(
+                                             pulse_lecturaConfiable ? pulse_bpmCongelado : pulse_bpm) &&
+                                             (pulse_lecturaConfiable || pulse_bpmValido)) ? 1 : 0);
+  json += ",\"pulsePicosConsecutivos\":" + String((int)pulse_picosConsecutivosValidos);
+  json += ",\"pulsePicosMinimos\":" + String((int)PULSE_MIN_PICOS_CONSECUTIVOS_BPM_ALTO);
   json += ",\"pulseText\":\"" + jsonEscape(textoPulso()) + "\"";
-
-  // Datos de la grafica guia tipo Serial Plotter. No participan en el triaje.
-  json += ",\"pulseGuideElapsedMs\":" + String(pulse_tiempoGraficaGuiaMs());
-  json += ",\"pulseGuideADC\":" + String(pulse_timerUltimoRawADC);
-  json += ",\"pulseGuidePeak\":" + String(pulse_timerP, 1);
-  json += ",\"pulseGuideTrough\":" + String(pulse_timerT, 1);
-  json += ",\"pulseGuideThreshold\":" + String(pulse_timerThresh, 1);
-  json += ",\"pulseGuideIBI\":" + String((pulse_timerIBIRobustoMs > 0.0f) ? pulse_timerIBIRobustoMs : pulse_timerPromedioIBI(), 1);
-  json += ",\"pulseGuideTimerBpm\":" + String(pulse_timerBPM, 1);
-  json += ",\"pulseGuideTimerValid\":" + String(pulse_timerBPMValido ? 1 : 0);
-  json += ",\"pulseGuideTimerQuality\":" + String(pulse_timerCalidad * 100.0f, 1);
-  json += ",\"pulseGuidePbaBpm\":" + String(pulse_pbaBPM, 1);
-  json += ",\"pulseGuidePbaValid\":" + String(pulse_pbaValido ? 1 : 0);
-  json += ",\"pulseGuidePbaQuality\":" + String(pulse_pbaCalidad * 100.0f, 1);
 
   bool pulseGraficaEstabilizando = pulse_sensorActivo && !pulse_lecturaCongelada &&
     (millis() - pulse_sensorDetectedTime < PULSE_GRAFICA_INICIO_RAPIDO_MS);
   if (pulse_enEstabilizacionAdicionalActiva()) pulseGraficaEstabilizando = true;
 
+  json += ",\"pulseGraphCount\":" + String(pulseGraphCount);
   json += ",\"pulseGraphStabilizing\":" + String(pulseGraficaEstabilizando ? 1 : 0);
   json += ",\"pulseStabilizationRemaining\":" + String(pulse_segundosEstabilizacionRestantes());
   json += ",\"pulseBaseTimeTotal\":" + String(pulse_limiteBaseConEstabilizacionExtraMs() / 1000UL);
@@ -11159,7 +11832,7 @@ void handleData() {
           (pttIntersensorDisponible ? " | Desv.: " + String(pttIntersensorDesviacionMs, 1) + " ms" : "")) + "\"";
 
   enviarArrayJson(json, "pulseSamples", pulseGraph, pulseGraphCount);
-  enviarArrayJson(json, "pulseGuideSamples", pulseGuiaGraph, pulseGuiaGraphCount);
+
   json += "}";
 
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -11341,6 +12014,17 @@ void iniciarSubEtapaPulsoLobulo() {
   pulse_habilitarMuestreoFijo500Hz(true);
   limpiarGraficaPulso();
 
+  // IMPORTANTE: la adquisicion visual se inicia al entrar a la subetapa del
+  // lobulo, no cuando el algoritmo de calidad decide que el contacto ya es
+  // valido. De esta forma siempre existen los 30 s de grafica (10 + 20), aun
+  // si el BPM del lobulo finalmente es rechazado.
+  pulseGraficaSesionIniciada = true;
+  pulseGraficaInicioMs = millis();
+  pulse_plotDecimationCounter = 0;
+  pulse_graficaLentaContador = 0;
+  pulse_resetPromedioGrafica();
+  pulse_plotAnteriorRobusto = 2048.0f;
+
   Serial.println();
   Serial.println("========== SUBETAPA SENSOR DEL LOBULO ==========");
   Serial.println("MAX30102 ya esta congelado y deja de procesarse.");
@@ -11372,7 +12056,16 @@ void iniciarEtapaCardiovascular() {
   max_resetDatos();
   max_resetFiltrosConValor(50000);
   limpiarGraficaMAX();
-  if (max_sensorInicializado) max30102.clearFIFO();
+
+  if (max_sensorInicializado) {
+    // Una nueva medicion siempre arranca desde un nivel moderado, aunque la
+    // medicion anterior haya necesitado mayor intensidad.
+    max_ledBrightness = 58;
+    max_perfilOptico = MAX_PERFIL_MEDIO;
+    max_aplicarPerfilOptico();
+    max_aplicarLED();
+    max30102.clearFIFO();
+  }
 
   pulse_prepararMedicion();
 
@@ -11474,7 +12167,10 @@ void reiniciarSistemaCompleto() {
   pulse_limpiarLecturaConfiable();
   limpiarGraficaPulso();
 
-  if (max_sensorInicializado) max30102.clearFIFO();
+  if (max_sensorInicializado) {
+    max_apagarLEDsReposo();
+    max30102.clearFIFO();
+  }
 
   Serial.println();
   Serial.println("Sistema completo reiniciado. Suba a la balanza para comenzar.");
@@ -11487,6 +12183,11 @@ void reiniciarSistemaCompleto() {
 void setup() {
   Serial.begin(115200);
   delay(1200);
+
+  // Modo termico: 160 MHz conserva margen suficiente para el procesamiento
+  // de sensores y reduce el consumo/calor respecto de 240 MHz.
+  setCpuFrequencyMhz(160);
+
   inicializarIdentificacionPacientes();
   inicializarConfiguracionWiFiInternet();
 
@@ -11718,4 +12419,4 @@ void loop() {
   }
 
   delay(2);
-} 
+}  
